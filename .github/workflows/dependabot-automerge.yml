@@ -1,0 +1,29 @@
+name: Dependabot auto-merge
+
+# Thin caller (added by the org reconciler). The logic and its safety notes
+# live in Aswincloud/.github .github/workflows/dependabot-merge.yml. Patch and
+# minor Dependabot PRs merge through the merge queue once every check,
+# including Socket.dev, has passed; majors wait for a human. No PAT.
+on:
+  # Intentional: runs this file from the base branch and never checks out or
+  # runs PR code; the reusable job is gated on dependabot[bot] PRs.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dependabot:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      id-token: write
+    # @main on purpose: token-broker only trusts this file on .github's main.
+    uses: Aswincloud/.github/.github/workflows/dependabot-merge.yml@main # zizmor: ignore[unpinned-uses]
