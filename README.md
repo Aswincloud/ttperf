@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Python](https://img.shields.io/badge/python-3.8+-blue.svg)
+![Python](https://img.shields.io/badge/python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 [![PyPI version](https://img.shields.io/pypi/v/ttperf.svg)](https://pypi.org/project/ttperf/)
 [![GitHub issues](https://img.shields.io/github/issues/Aswincloud/ttperf)](https://github.com/Aswincloud/ttperf/issues)
@@ -260,7 +260,7 @@ The tool extracts the following key metrics:
 
 ## 📦 Requirements
 
-- Python 3.8+
+- Python 3.10+
 - pandas
 - Tenstorrent's TT-Metal development environment
 - pytest

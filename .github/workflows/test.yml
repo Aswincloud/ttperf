@@ -13,19 +13,12 @@ permissions:
 jobs:
   test:
     name: test (${{ matrix.python-version }})
-    # Ubuntu 26.04 (ubuntu-latest) has no Python 3.8/3.9; requires-python is
-    # still >=3.8, so those run on 24.04.
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python-version: "3.8", os: ubuntu-24.04 }
-          - { python-version: "3.9", os: ubuntu-24.04 }
-          - { python-version: "3.10", os: ubuntu-latest }
-          - { python-version: "3.11", os: ubuntu-latest }
-          - { python-version: "3.12", os: ubuntu-latest }
-          - { python-version: "3.13", os: ubuntu-latest }
+        # Every CPython release still receiving security fixes (3.8/3.9 are EOL).
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
     - name: Check out code
