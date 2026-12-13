@@ -9,6 +9,6 @@
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
-    "wrangler": "^4.103.0"
+    "wrangler": "^4.173.1"
   }
 }
