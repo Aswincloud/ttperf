@@ -290,8 +290,48 @@ def set_test_configuration(
             print(f"   Memory Config: {memory_config}")
 
 
+def parse_simple_config(text: str) -> dict:
+    """Parse the flat ``key: value`` config format without needing PyYAML.
+
+    Covers everything the documented ``.ttperf.yaml`` uses: one ``key: value``
+    per line, ``#`` comments, optional quotes, and ``[1, 1, 32, 32]`` lists
+    (kept as text; parse_shape understands them). An INI file with a
+    ``[defaults]`` section is also accepted, as in earlier versions.
+    """
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith('#')]
+    if lines and lines[0].startswith('[') and lines[0].endswith(']'):
+        import configparser
+        cp = configparser.ConfigParser()
+        cp.read_string(text)
+        return dict(cp['defaults']) if 'defaults' in cp else {}
+
+    config = {}
+    for line in lines:
+        if line in ('---', '...'):
+            continue
+        key, sep, value = line.partition(':')
+        key = key.strip()
+        if not sep or not key or ' ' in key:
+            raise ValueError(f"cannot parse line: {line!r}")
+        comment = value.find(' #')
+        if comment != -1:
+            value = value[:comment]
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if value and value.lower() not in ('null', '~'):
+            config[key] = value
+    return config
+
+
 def load_config_file() -> dict:
-    """Load defaults from ~/.ttperf.yaml or ./.ttperf.yaml if present."""
+    """Load defaults from ./.ttperf.yaml or ~/.ttperf.yaml if present.
+
+    Uses PyYAML when it is installed and a small built-in parser otherwise, so
+    the documented flat config works with a plain ``pip install ttperf``. A
+    broken config file is reported as a warning and never aborts the run.
+    """
     config = {}
     candidates = [
         os.path.join(os.getcwd(), '.ttperf.yaml'),
@@ -300,20 +340,19 @@ def load_config_file() -> dict:
     for path in candidates:
         if os.path.exists(path):
             try:
-                import yaml
                 with open(path, 'r') as f:
-                    loaded = yaml.safe_load(f)
-                    if isinstance(loaded, dict):
-                        config = loaded
-                        logger.debug("Loaded config from %s", path)
-            except ImportError:
-                # PyYAML not available; try configparser as fallback
-                import configparser
-                cp = configparser.ConfigParser()
-                cp.read(path)
-                if 'defaults' in cp:
-                    config = dict(cp['defaults'])
-                    logger.debug("Loaded config (ini) from %s", path)
+                    text = f.read()
+                try:
+                    import yaml
+                except ImportError:
+                    loaded = parse_simple_config(text)
+                else:
+                    loaded = yaml.safe_load(text)
+                if isinstance(loaded, dict):
+                    config = loaded
+                    logger.debug("Loaded config from %s", path)
+                elif loaded is not None:
+                    logger.warning("Ignoring config file %s: expected 'key: value' entries", path)
             except Exception as e:
                 logger.warning("Could not load config file %s: %s", path, e)
             break

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bitwise_left_shift` / `bitwise_right_shift` were each defined twice in the bundled test file; the shadowing copies are removed so these operations use the common helper path and honour `--shape`, `--layout` and `--memory-config`
 - `--help`, `--version` and `--list-ops` no longer import pandas, so they return immediately
 - Pass/fail status (and the exit code) is taken from pytest's final summary line, so counts printed in device or test logs can no longer flip the result; all-skipped runs report `SKIPPED`
+- A `.ttperf.yaml` no longer crashes every command when PyYAML is not installed: flat `key: value` config files are read by a built-in parser, and a malformed config file produces a warning instead of a traceback
 - Defaults from `~/.ttperf.yaml` / `./.ttperf.yaml` are now applied to operation runs even when no config flag is passed on the command line
 - `shape` in the config file may be a YAML list; `~` in `output_dir` is expanded
 - Test paths containing spaces and parametrized ids containing spaces or quotes are profiled correctly

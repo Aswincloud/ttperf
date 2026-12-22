@@ -36,7 +36,7 @@
 # Install from PyPI (recommended)
 pip install ttperf
 
-# With YAML config file support
+# With PyYAML, for config files that use more than flat `key: value` lines
 pip install "ttperf[yaml]"
 ```
 
@@ -171,7 +171,9 @@ memory_config: dram
 output_dir: ./results
 ```
 
-CLI flags always override config file values. The tensor settings apply to
+CLI flags always override config file values. A flat file like the one above
+is read without any extra dependency; install `ttperf[yaml]` only if you want
+full YAML syntax. The tensor settings apply to
 operation runs (`ttperf add`); `shape` may also be written as a YAML list
 (`shape: [1, 1, 32, 32]`), and `~` in `output_dir` is expanded.
 
@@ -302,7 +304,7 @@ The tool extracts the following key metrics:
 - pandas
 - Tenstorrent's TT-Metal development environment
 - pytest
-- PyYAML (optional, for config file support)
+- PyYAML (optional; flat `key: value` config files work without it)
 
 ## 🗂️ Project Structure
 

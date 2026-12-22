@@ -182,29 +182,64 @@ class TestLoadConfigFile(unittest.TestCase):
             result = t.load_config_file()
         self.assertEqual(result, {})
 
-    def test_loads_yaml_when_present(self):
-        yaml_content = "shape: 1,1,64,64\ndtype: float32\n"
-        with tempfile.NamedTemporaryFile(suffix='.yaml', delete=False, mode='w') as f:
-            f.write(yaml_content)
-            f.flush()
-            fname = f.name
+    def _load_from(self, content, without_yaml=False):
+        """Run load_config_file() in a temp cwd holding a .ttperf.yaml."""
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, '.ttperf.yaml'), 'w') as f:
+                f.write(content)
+            os.chdir(tmp)
+            try:
+                if without_yaml:
+                    # None in sys.modules makes `import yaml` raise ImportError
+                    with patch.dict(sys.modules, {'yaml': None}):
+                        return t.load_config_file()
+                return t.load_config_file()
+            finally:
+                os.chdir(old_cwd)
 
+    DOCUMENTED = ("# ~/.ttperf.yaml\n"
+                  "shape: 1,1,64,64\n"
+                  "dtype: float32   # trailing comment\n"
+                  "layout: 'tile'\n"
+                  "memory_config: l1\n"
+                  "output_dir: ./results\n")
+
+    def test_loads_yaml_when_present(self):
         try:
-            # Temporarily redirect config search to our temp file
-            with patch.object(t, 'load_config_file', wraps=t.load_config_file):
-                with patch('os.path.exists') as mock_exists:
-                    mock_exists.side_effect = lambda p: p == fname or os.path.exists(p)
-                    # Directly call yaml loading logic
-                    try:
-                        import yaml
-                        with open(fname) as yf:
-                            loaded = yaml.safe_load(yf)
-                        self.assertIn('shape', loaded)
-                        self.assertEqual(loaded['dtype'], 'float32')
-                    except ImportError:
-                        self.skipTest("PyYAML not installed")
-        finally:
-            os.unlink(fname)
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        result = self._load_from(self.DOCUMENTED)
+        self.assertEqual(result['shape'], '1,1,64,64')
+        self.assertEqual(result['dtype'], 'float32')
+        self.assertEqual(result['output_dir'], './results')
+
+    def test_documented_config_loads_without_pyyaml(self):
+        # A plain `pip install ttperf` has no PyYAML; this used to crash.
+        result = self._load_from(self.DOCUMENTED, without_yaml=True)
+        self.assertEqual(result, {
+            'shape': '1,1,64,64', 'dtype': 'float32', 'layout': 'tile',
+            'memory_config': 'l1', 'output_dir': './results',
+        })
+
+    def test_list_shape_without_pyyaml_is_usable(self):
+        result = self._load_from("shape: [1, 1, 8, 8]\n", without_yaml=True)
+        self.assertEqual(t.parse_shape(result['shape']), (1, 1, 8, 8))
+
+    def test_ini_defaults_section_still_supported_without_pyyaml(self):
+        result = self._load_from("[defaults]\ndtype = int32\n", without_yaml=True)
+        self.assertEqual(result, {'dtype': 'int32'})
+
+    def test_broken_config_warns_instead_of_crashing(self):
+        for without_yaml in (True, False):
+            with self.assertLogs(t.logger, level='WARNING'):
+                result = self._load_from("shape: [1, 1\n  nested:\n- what\n", without_yaml=without_yaml)
+            self.assertEqual(result, {})
+
+    def test_non_mapping_config_is_ignored(self):
+        with self.assertLogs(t.logger, level='WARNING'):
+            self.assertEqual(self._load_from("- just\n- a list\n"), {})
 
 
 # ---------------------------------------------------------------------------
