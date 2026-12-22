@@ -35,10 +35,10 @@ yaml = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Aswincloud/ttperf"
+Homepage = "https://ttperf.aswincloud.com"
 Repository = "https://github.com/Aswincloud/ttperf"
 Issues = "https://github.com/Aswincloud/ttperf/issues"
-Documentation = "https://github.com/Aswincloud/ttperf/blob/master/README.md"
+Documentation = "https://github.com/Aswincloud/ttperf/blob/main/README.md"
 
 [project.scripts]
 ttperf = "ttperf.ttperf:main"

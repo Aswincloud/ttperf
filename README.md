@@ -120,7 +120,13 @@ Options:
  --dram                Use DRAM memory (default)
  --l1                  Use L1 memory
  --output-dir DIR      Copy generated CSV to this directory
+ --no-split            Profile all parametrized cases in a single run
+                       (default: each case is profiled individually)
 ```
+
+Exit codes: `0` when the profiled test passed (and for `--help`, `--version`,
+`--list-ops`), `1` when a test failed or no results could be read, `2` for an
+unknown option.
 
 ## ⚙️ Config File
 
@@ -135,7 +141,9 @@ memory_config: dram
 output_dir: ./results
 ```
 
-CLI flags always override config file values.
+CLI flags always override config file values. The tensor settings apply to
+operation runs (`ttperf add`); `shape` may also be written as a YAML list
+(`shape: [1, 1, 32, 32]`), and `~` in `output_dir` is expanded.
 
 ## 💡 Usage Examples
 

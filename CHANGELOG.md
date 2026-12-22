@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
+- The bundled operations test file is always loaded from the installed package, never from the current directory
+
+### Fixed
+- Defaults from `~/.ttperf.yaml` / `./.ttperf.yaml` are now applied to operation runs even when no config flag is passed on the command line
+- `shape` in the config file may be a YAML list; `~` in `output_dir` is expanded
+- Test paths containing spaces and parametrized ids containing spaces or quotes are profiled correctly
+- `ttperf --help` exits with status 0
+- Unknown options are rejected (exit status 2) instead of silently becoming the profile name
+- Shapes with zero or negative dimensions are rejected up front
+
 ## [0.1.6] - 2025-01-14
 
 ### Added
