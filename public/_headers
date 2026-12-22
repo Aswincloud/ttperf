@@ -1,0 +1,12 @@
+# Security headers for the static landing page (Cloudflare Workers static assets).
+#
+# script-src keeps 'unsafe-inline' only because Cloudflare injects its own inline
+# bot-detection snippet into HTML responses at the edge; the page itself ships no
+# inline scripts. Everything else is locked to this origin plus Google Fonts.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin

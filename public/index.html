@@ -71,7 +71,7 @@
       <ul class="hero-meta">
         <li><b>263</b> operations</li>
         <li><b>1</b> command</li>
-        <li>Python <b>3.8+</b></li>
+        <li>Python <b>3.10+</b></li>
       </ul>
     </div>
 
@@ -84,7 +84,7 @@
       <div class="terminal-body" id="term">
         <div class="term-line"><span class="prompt">$</span> <span class="typed" id="typed"></span><span class="cursor" id="cursor">&#9608;</span></div>
         <div class="term-out" id="term-out" hidden>
-          <div class="ln dim">Auto-generated profile name: temp_test_add</div>
+          <div class="ln dim">Auto-generated profile name: test_add</div>
           <div class="ln dim">Running test...</div>
           <div class="ln rule">============================================================</div>
           <div class="ln">TEST SUMMARY</div>
@@ -200,7 +200,17 @@
 
       <p class="ops-count" id="ops-count" aria-live="polite"></p>
       <div class="op-grid" id="op-grid"></div>
-      <p class="ops-empty" id="ops-empty" hidden>No operations match that filter.</p>
+      <div class="ops-more" id="ops-more" hidden>
+        <button class="btn btn-ghost" id="ops-more-btn" type="button">Show all operations</button>
+      </div>
+      <div class="ops-empty" id="ops-empty" hidden>
+        <p>No operations match that filter.</p>
+        <button class="btn btn-ghost" id="ops-reset" type="button">Clear filters</button>
+      </div>
+      <noscript>
+        <p class="ops-empty">The interactive list needs JavaScript. Run <code>ttperf --list-ops</code> to
+          print every supported operation, or read the raw <a href="/ops.json">ops.json</a>.</p>
+      </noscript>
     </div>
   </section>
 
@@ -221,7 +231,7 @@
           <button class="codecopy" data-copy="ttperf add" type="button"><code>ttperf add</code><span class="cc">copy</span></button>
         </div>
       </div>
-      <p class="install-note">Requires a Tenstorrent TT-Metal environment, Python 3.8+, and pytest. <code>PyYAML</code> is optional, for config files.</p>
+      <p class="install-note">Requires a Tenstorrent TT-Metal environment, Python 3.10+, and pytest. <code>PyYAML</code> is optional, for config files.</p>
     </div>
   </section>
 

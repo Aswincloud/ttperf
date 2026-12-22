@@ -207,7 +207,7 @@ ttperf -l
 
 ### Output Example
 ```
-Auto-generated profile name: temp_test_add
+Auto-generated profile name: test_add
 Running test...
 
 ============================================================
