@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--json FILE` writes a machine-readable report (status, device kernel duration, CSV path and config per case), also when the run fails
+
 ### Security
 - Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
 - The bundled operations test file is always loaded from the installed package, never from the current directory
@@ -15,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ttperf <operation>` no longer fails with `ModuleNotFoundError: pkg_resources` in environments with a current setuptools (or none at all, as in Python 3.12+ virtualenvs)
 - `bitwise_left_shift` / `bitwise_right_shift` were each defined twice in the bundled test file; the shadowing copies are removed so these operations use the common helper path and honour `--shape`, `--layout` and `--memory-config`
 - `--help`, `--version` and `--list-ops` no longer import pandas, so they return immediately
+- Pass/fail status (and the exit code) is taken from pytest's final summary line, so counts printed in device or test logs can no longer flip the result; all-skipped runs report `SKIPPED`
 - Defaults from `~/.ttperf.yaml` / `./.ttperf.yaml` are now applied to operation runs even when no config flag is passed on the command line
 - `shape` in the config file may be a YAML list; `~` in `output_dir` is expanded
 - Test paths containing spaces and parametrized ids containing spaces or quotes are profiled correctly
