@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- `ttperf <operation>` no longer fails with `ModuleNotFoundError: pkg_resources` in environments with a current setuptools (or none at all, as in Python 3.12+ virtualenvs)
+- `bitwise_left_shift` / `bitwise_right_shift` were each defined twice in the bundled test file; the shadowing copies are removed so these operations use the common helper path and honour `--shape`, `--layout` and `--memory-config`
+- `--help`, `--version` and `--list-ops` no longer import pandas, so they return immediately
 - Defaults from `~/.ttperf.yaml` / `./.ttperf.yaml` are now applied to operation runs even when no config flag is passed on the command line
 - `shape` in the config file may be a YAML list; `~` in `output_dir` is expanded
 - Test paths containing spaces and parametrized ids containing spaces or quotes are profiled correctly

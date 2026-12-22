@@ -4,7 +4,6 @@ import sys
 import os
 import subprocess
 import shutil
-import pandas as pd
 import re
 import ast
 import shlex
@@ -97,6 +96,7 @@ def extract_csv_path(output: str) -> str:
 
 def get_device_kernel_duration(csv_path: str) -> float:
     """Read the CSV and return the total DEVICE KERNEL DURATION."""
+    import pandas as pd  # deferred: keeps --help/--version/--list-ops fast
     df = pd.read_csv(csv_path)
     target_col = "DEVICE KERNEL DURATION [ns]"
     if target_col not in df.columns:
@@ -124,6 +124,7 @@ def safe_device_kernel_duration(csv_path: str) -> Optional[float]:
     make up that case's total device time.
     """
     try:
+        import pandas as pd
         df = pd.read_csv(csv_path)
         target_col = "DEVICE KERNEL DURATION [ns]"
         if target_col not in df.columns:
@@ -602,6 +603,7 @@ def extract_config_from_csv(csv_path: str) -> dict:
     """Extract test configuration from the CSV file."""
     config: dict = {}
     try:
+        import pandas as pd
         df = pd.read_csv(csv_path)
         if len(df) > 0:
             row = df.iloc[0]
