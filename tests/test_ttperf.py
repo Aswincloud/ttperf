@@ -646,3 +646,89 @@ class TestSiteOpsInSync(unittest.TestCase):
             self.assertEqual(op['dtype'], cfg['dtype'], op['name'])
             self.assertEqual(op['layout'], cfg['layout'], op['name'])
             self.assertEqual(op['shape'], "x".join(str(d) for d in cfg['shape']), op['name'])
+
+
+# ---------------------------------------------------------------------------
+# Bundled operations test file — static checks (it needs ttnn hardware to run)
+# ---------------------------------------------------------------------------
+
+class TestBundledOperationsFile(unittest.TestCase):
+
+    DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(t.__file__)), 'data')
+    TEST_FILE = os.path.join(DATA_DIR, 'test_eltwise_operations.py')
+    CONFIG_FILE = os.path.join(DATA_DIR, 'operation_configs.json')
+
+    def _tree(self):
+        import ast
+        with open(self.TEST_FILE) as f:
+            return ast, ast.parse(f.read())
+
+    def test_does_not_import_pkg_resources(self):
+        # pkg_resources is gone from current setuptools, and Python 3.12+ venvs
+        # ship without setuptools: importing it breaks every `ttperf <op>` run.
+        ast, tree = self._tree()
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split('.')[0])
+        self.assertNotIn('pkg_resources', imported)
+
+    def test_no_duplicate_test_methods(self):
+        # A second definition silently replaces the first one in the class body.
+        ast, tree = self._tree()
+        cls = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.ClassDef) and n.name == 'TestEltwiseOperations')
+        names = [n.name for n in cls.body if isinstance(n, ast.FunctionDef)]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        self.assertEqual(dupes, [])
+
+    def test_operation_configs_have_no_duplicate_keys(self):
+        import json
+
+        def reject_duplicates(pairs):
+            keys = [k for k, _ in pairs]
+            dupes = sorted({k for k in keys if keys.count(k) > 1})
+            if dupes:
+                raise AssertionError(f"duplicate keys in operation_configs.json: {dupes}")
+            return dict(pairs)
+
+        with open(self.CONFIG_FILE) as f:
+            configs = json.load(f, object_pairs_hook=reject_duplicates)
+        self.assertIn('defaults', configs)
+
+    def test_every_configured_operation_has_a_test(self):
+        import json
+        with open(self.CONFIG_FILE) as f:
+            configured = set(json.load(f)['operations'])
+        missing = sorted(configured - set(t.get_operation_test_mapping()))
+        self.assertEqual(missing, [])
+
+    def test_config_helpers_work_without_pkg_resources(self):
+        """Import the bundled file with ttnn/torch stubbed and pkg_resources blocked."""
+        import importlib.util
+        import types
+
+        class _Stub(types.ModuleType):
+            __path__ = []  # look like a package so submodule imports resolve
+
+            def __getattr__(self, name):
+                if name.startswith('__'):
+                    raise AttributeError(name)
+                return MagicMock()
+
+        stubs = {name: _Stub(name) for name in (
+            'pytest', 'torch', 'ttnn', 'tests', 'tests.ttnn',
+            'tests.ttnn.utils_for_testing', 'scipy', 'scipy.special', 'numpy')}
+        stubs['pkg_resources'] = None  # makes `import pkg_resources` raise ImportError
+        env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+        with patch.dict(sys.modules, stubs), patch.dict(os.environ, env, clear=True):
+            spec = importlib.util.spec_from_file_location('_ttperf_bundled_ops', self.TEST_FILE)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            cfg = module.get_operation_config('bitwise_left_shift')
+            self.assertEqual(cfg['dtype'], 'int32')
+            self.assertEqual((cfg['min_val'], cfg['max_val']), (0, 31))
+            self.assertEqual(module.get_operation_config('add')['shape'], [1, 1, 32, 32])
+            self.assertTrue(callable(module.TestEltwiseOperations.test_bitwise_left_shift))

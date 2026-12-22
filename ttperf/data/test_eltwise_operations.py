@@ -9,7 +9,6 @@ import scipy.special
 import numpy as np
 import os
 import json
-import pkg_resources
 
 
 # =============================================================================
@@ -17,17 +16,14 @@ import pkg_resources
 # =============================================================================
 
 def load_operation_configs():
-    """Load operation configurations from JSON file."""
-    try:
-        # Try to load from package data first
-        config_path = pkg_resources.resource_filename('ttperf', 'data/operation_configs.json')
-        with open(config_path, 'r') as f:
-            return json.load(f)
-    except (FileNotFoundError, pkg_resources.DistributionNotFound):
-        # Fallback to local file
-        local_path = os.path.join(os.path.dirname(__file__), 'operation_configs.json')
-        with open(local_path, 'r') as f:
-            return json.load(f)
+    """Load operation configurations from the JSON file shipped next to this test.
+
+    Resolved relative to this file (no pkg_resources: it is no longer part of
+    setuptools, and Python 3.12+ virtualenvs do not install setuptools at all).
+    """
+    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'operation_configs.json')
+    with open(config_path, 'r') as f:
+        return json.load(f)
 
 def get_operation_config(operation_name: str):
     """Get configuration for a specific operation from JSON."""
@@ -1890,60 +1886,6 @@ class TestEltwiseOperations:
         
         assert_tensors_close(ttnn_result[0], torch_result[0])
         assert_tensors_close(ttnn_result[1], torch_result[1])
-
-    def test_bitwise_left_shift(self, device):
-        """Test bitwise left shift operation."""
-        # Get configuration
-        config = get_operation_config('bitwise_left_shift')
-        shape = tuple(config['shape'])
-        dtype = ttnn.int32  # Force int32 for bitwise operations
-        layout = ttnn.TILE_LAYOUT if config['layout'] == 'tile' else ttnn.ROW_MAJOR_LAYOUT
-        
-        # Create input tensors
-        a = ttnn.tensor(shape, dtype=dtype, layout=layout, device=device)
-        b = ttnn.tensor(shape, dtype=dtype, layout=layout, device=device)
-        
-        # Initialize with random values (0-31 for shift amount)
-        a.random_(0, 1000)  # Values to be shifted
-        b.random_(0, 31)    # Shift amounts
-        
-        # Convert to PyTorch tensors for reference
-        a_torch = torch.tensor(a.numpy(), dtype=torch.int32)
-        b_torch = torch.tensor(b.numpy(), dtype=torch.int32)
-        
-        # Perform operations
-        c = ttnn.bitwise_left_shift(a, b)
-        c_torch = torch.bitwise_left_shift(a_torch, b_torch)
-        
-        # Compare results
-        np.testing.assert_array_equal(c.numpy(), c_torch.numpy())
-
-    def test_bitwise_right_shift(self, device):
-        """Test bitwise right shift operation."""
-        # Get configuration
-        config = get_operation_config('bitwise_right_shift')
-        shape = tuple(config['shape'])
-        dtype = ttnn.int32  # Force int32 for bitwise operations
-        layout = ttnn.TILE_LAYOUT if config['layout'] == 'tile' else ttnn.ROW_MAJOR_LAYOUT
-        
-        # Create input tensors
-        a = ttnn.tensor(shape, dtype=dtype, layout=layout, device=device)
-        b = ttnn.tensor(shape, dtype=dtype, layout=layout, device=device)
-        
-        # Initialize with random values (0-31 for shift amount)
-        a.random_(0, 1000)  # Values to be shifted
-        b.random_(0, 31)    # Shift amounts
-        
-        # Convert to PyTorch tensors for reference
-        a_torch = torch.tensor(a.numpy(), dtype=torch.int32)
-        b_torch = torch.tensor(b.numpy(), dtype=torch.int32)
-        
-        # Perform operations
-        c = ttnn.bitwise_right_shift(a, b)
-        c_torch = torch.bitwise_right_shift(a_torch, b_torch)
-        
-        # Compare results
-        np.testing.assert_array_equal(c.numpy(), c_torch.numpy())
 
 # =============================================================================
 # OPERATION INVENTORY AND STATISTICS

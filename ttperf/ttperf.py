@@ -34,13 +34,6 @@ def load_operation_configs() -> Dict:
         return json.loads(config_text)
     except Exception:
         pass
-    try:
-        import pkg_resources
-        config_path = pkg_resources.resource_filename('ttperf', 'data/operation_configs.json')
-        with open(config_path, 'r') as f:
-            return json.load(f)
-    except Exception:
-        pass
     local_path = os.path.join(os.path.dirname(__file__), 'data', 'operation_configs.json')
     with open(local_path, 'r') as f:
         return json.load(f)
