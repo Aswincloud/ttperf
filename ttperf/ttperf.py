@@ -7,6 +7,7 @@ import shutil
 import pandas as pd
 import re
 import ast
+import shlex
 import json
 import argparse
 import logging
@@ -69,19 +70,13 @@ def get_expected_config_for_operation(operation_name: str) -> dict:
 
 def get_test_file_path() -> str:
     """Get the path to the test_eltwise_operations.py file."""
-    try:
-        import pkg_resources
-        test_file = pkg_resources.resource_filename('ttperf', 'data/test_eltwise_operations.py')
-        if os.path.exists(test_file):
-            return test_file
-    except Exception:
-        pass
-
+    # The copy bundled with the package always wins. It is resolved relative to
+    # this module (no pkg_resources, which newer setuptools no longer ships), so
+    # a same-named file in the current directory can never shadow it.
     possible_paths = [
-        "test_eltwise_operations.py",
-        "ttperf/data/test_eltwise_operations.py",
-        os.path.join(os.path.dirname(__file__), "data", "test_eltwise_operations.py"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "test_eltwise_operations.py"),
         os.path.join(os.getcwd(), "test_eltwise_operations.py"),
+        os.path.join(os.getcwd(), "ttperf", "data", "test_eltwise_operations.py"),
         os.path.join(os.path.expanduser("~"), "ttperf", "test_eltwise_operations.py")
     ]
 
@@ -207,10 +202,17 @@ def get_test_method_for_operation(operation_name: str) -> Optional[str]:
     return operation_mapping.get(operation_name.lower())
 
 
-def parse_shape(shape_str: str) -> tuple:
-    """Parse shape string like '1,1,32,32' to tuple."""
+def parse_shape(shape_str) -> tuple:
+    """Parse a shape like '1,1,32,32' (or a YAML list [1, 1, 32, 32]) to a tuple."""
+    if isinstance(shape_str, (list, tuple)):
+        parts = [str(x) for x in shape_str]
+    else:
+        parts = str(shape_str).strip().strip('()[]').split(',')
     try:
-        return tuple(int(x.strip()) for x in shape_str.split(','))
+        shape = tuple(int(x.strip()) for x in parts)
+        if not shape or any(dim <= 0 for dim in shape):
+            raise ValueError("dimensions must be positive integers")
+        return shape
     except ValueError:
         print(f"❌ Invalid shape format: {shape_str}. Expected format: 1,1,32,32")
         sys.exit(1)
@@ -227,7 +229,7 @@ def validate_dtype(dtype_str: str) -> str:
         'int32': 'int32',
         'i32': 'int32'
     }
-    dtype_lower = dtype_str.lower()
+    dtype_lower = str(dtype_str).strip().lower()
     if dtype_lower in dtype_aliases:
         return dtype_aliases[dtype_lower]
     valid_options = sorted(set(dtype_aliases.keys()))
@@ -243,7 +245,7 @@ def validate_layout(layout_str: str) -> str:
         'rm': 'row_major',
         'rowmajor': 'row_major'
     }
-    layout_lower = layout_str.lower()
+    layout_lower = str(layout_str).strip().lower()
     if layout_lower in layout_aliases:
         return layout_aliases[layout_lower]
     valid_options = sorted(set(layout_aliases.keys()))
@@ -259,7 +261,7 @@ def validate_memory_config(memory_config_str: str) -> str:
         'dram_interleaved': 'dram',
         'l1_memory': 'l1'
     }
-    memory_config_lower = memory_config_str.lower()
+    memory_config_lower = str(memory_config_str).strip().lower()
     if memory_config_lower in memory_config_aliases:
         return memory_config_aliases[memory_config_lower]
     valid_options = sorted(set(memory_config_aliases.keys()))
@@ -443,7 +445,7 @@ def parse_args(argv: List[str]) -> Tuple:
 
     if "--help" in argv or "-h" in argv:
         print_help()
-        sys.exit(1)
+        sys.exit(0)
 
     if "--list-ops" in argv or "-l" in argv:
         print_supported_operations()
@@ -476,6 +478,12 @@ def parse_args(argv: List[str]) -> Tuple:
     custom_config = None
     operation_name = None
 
+    unknown_flags = [arg for arg in remaining if arg.startswith('-') and not os.path.exists(arg)]
+    if unknown_flags:
+        print(f"❌ Unknown option: {unknown_flags[0]}")
+        print("   Run 'ttperf --help' to see the available options.")
+        sys.exit(2)
+
     for arg in remaining:
         if arg.endswith(".py") or "::" in arg or os.path.exists(arg):
             test_cmd = arg
@@ -498,13 +506,24 @@ def parse_args(argv: List[str]) -> Tuple:
     # on the command line. We can't rely on parsed args because --memory-config
     # defaults to 'dram', which would make every op run look custom.
     config_flag_prefixes = ('--shape', '--dtype', '--layout', '--memory-config', '--dram', '--l1')
+    # argparse also accepts unambiguous abbreviations (e.g. --shap), so match
+    # on the option name as a prefix of a config flag, not only exact tokens.
     user_passed_config = any(
-        tok == flag or tok.startswith(flag + '=')
-        for tok in argv for flag in config_flag_prefixes
+        len(opt) > 2 and flag.startswith(opt)
+        for opt in (tok.split('=', 1)[0] for tok in argv if tok.startswith('--'))
+        for flag in config_flag_prefixes
     )
+    # Defaults from ~/.ttperf.yaml / ./.ttperf.yaml count too, but only for
+    # operation runs: they must not trigger the "only works with operation
+    # names" warning every time a plain test file is profiled.
+    file_has_config = any(
+        file_config.get(key) is not None
+        for key in ('shape', 'dtype', 'layout', 'memory_config')
+    )
+    is_operation_run = bool(test_cmd and "test_eltwise_operations.py" in test_cmd)
 
-    if user_passed_config:
-        if test_cmd and "test_eltwise_operations.py" in test_cmd:
+    if user_passed_config or (file_has_config and is_operation_run):
+        if is_operation_run:
             shape = parse_shape(args.shape) if args.shape else (1, 1, 32, 32)
             dtype = validate_dtype(args.dtype) if args.dtype else "bfloat16"
             layout = validate_layout(args.layout) if args.layout else "tile"
@@ -530,14 +549,16 @@ def parse_args(argv: List[str]) -> Tuple:
         if not args.quiet:
             print(f"Auto-generated profile name: {name}")
 
-    return name, test_cmd, args.debug, custom_config, args.quiet, args.output_dir, args.no_split
+    output_dir = os.path.expanduser(str(args.output_dir)) if args.output_dir else None
+
+    return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split
 
 
 def find_tt_metal_path() -> str:
     """Find tt-metal directory path in order of preference."""
     pythonpath = os.environ.get('PYTHONPATH', '')
     if pythonpath:
-        for path in pythonpath.split(':'):
+        for path in pythonpath.split(os.pathsep):
             if 'tt-metal' in path:
                 if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
                     if os.path.exists(path) and os.path.isdir(path):
@@ -548,17 +569,26 @@ def find_tt_metal_path() -> str:
 
     cwd = os.getcwd()
     current = cwd
-    while current != '/':
+    while True:
         if os.path.basename(current) == 'tt-metal':
             return current
-        current = os.path.dirname(current)
+        parent = os.path.dirname(current)
+        if parent == current:  # reached the filesystem root
+            break
+        current = parent
 
     return cwd
 
 
 def build_profile_command(name: str, test_cmd: str) -> str:
-    """Build the tracy profile command string."""
-    name_arg = f"-n {name}" if name else ""
+    """Build the tracy profile command string.
+
+    Every user-controlled piece (tool path, profile name, test target) is
+    shell-quoted, so paths with spaces and parametrized ids such as
+    ``test_x[a b]`` reach pytest intact and nothing in them is interpreted by
+    the shell. Plain names and paths are left exactly as they were.
+    """
+    name_arg = f"-n {shlex.quote(name)} " if name else ""
     tt_metal_path = find_tt_metal_path()
 
     tracy_tool = os.path.join(tt_metal_path, "tools", "tracy", "profile_this.py")
@@ -571,7 +601,8 @@ def build_profile_command(name: str, test_cmd: str) -> str:
         print(f"      - Add tt-metal to PYTHONPATH: export PYTHONPATH=/path/to/tt-metal")
         print(f"      - Run from within tt-metal directory: cd /path/to/tt-metal")
 
-    return f"{tracy_tool} {name_arg} -c \"pytest {test_cmd}\""
+    inner_cmd = f"pytest {shlex.quote(test_cmd)}"
+    return f"{shlex.quote(tracy_tool)} {name_arg}-c {shlex.quote(inner_cmd)}"
 
 
 def extract_config_from_csv(csv_path: str) -> dict:
@@ -739,13 +770,15 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
 
     # Override addopts (tt-metal sets -vvs, which forces the verbose tree view)
     # so --collect-only -q emits flat, parseable node ids.
-    collect_cmd = (
-        f'python3 -m pytest "{test_cmd}" --collect-only -q '
-        f'-o addopts="" -p no:cacheprovider'
-    )
+    # Passed as an argument list (no shell), so the test path is never
+    # interpreted by a shell, whatever characters it contains.
+    collect_cmd = [
+        'python3', '-m', 'pytest', test_cmd, '--collect-only', '-q',
+        '-o', 'addopts=', '-p', 'no:cacheprovider',
+    ]
     try:
         result = subprocess.run(
-            collect_cmd, shell=True, capture_output=True, text=True, timeout=600
+            collect_cmd, capture_output=True, text=True, timeout=600
         )
     except Exception as e:
         logger.debug("Test collection failed: %s", e)
@@ -795,7 +828,7 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
     except KeyboardInterrupt:
         process.terminate()
         print("❌ Aborted.")
-        sys.exit(1)
+        sys.exit(130)
 
     process.wait()
     return "".join(output_lines)
