@@ -350,6 +350,7 @@ Options:
   --dram                  Use DRAM memory (default)
   --l1                    Use L1 memory
   --output-dir DIR        Copy generated CSV to this directory after profiling
+  --json FILE             Also write the results as JSON to FILE (for CI/scripts)
   --no-split              Profile all parametrized cases in a single run
                           (default: each case is profiled individually)
 
@@ -458,6 +459,7 @@ def parse_args(argv: List[str]) -> Tuple:
     parser.add_argument('--l1', action='store_const', const='l1', dest='memory_config')
     parser.add_argument('--output-dir', type=str, default=file_config.get('output_dir'))
     parser.add_argument('--no-split', action='store_true')
+    parser.add_argument('--json', dest='json_path', type=str, default=None)
 
     args, remaining = parser.parse_known_args(argv)
 
@@ -545,7 +547,9 @@ def parse_args(argv: List[str]) -> Tuple:
 
     output_dir = os.path.expanduser(str(args.output_dir)) if args.output_dir else None
 
-    return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split
+    json_path = os.path.expanduser(str(args.json_path)) if args.json_path else None
+
+    return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split, json_path
 
 
 def find_tt_metal_path() -> str:
@@ -905,11 +909,49 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     print("=" * 60)
 
 
-def run_single(name, test_cmd, debug, custom_config, quiet, output_dir) -> bool:
+def write_json_report(path: str, name: str, results: List[dict]) -> None:
+    """Write a machine-readable summary of a run (one entry per profiled case)."""
+    report = {
+        'ttperf_version': __version__,
+        'profile': name,
+        'ok': bool(results) and all(r.get('status') == 'PASSED' for r in results),
+        'cases': [
+            {
+                'test': r.get('label'),
+                'status': r.get('status', 'unknown'),
+                'device_kernel_duration_ns': r.get('duration'),
+                'csv_path': r.get('csv_path'),
+                'copied_to': r.get('copied'),
+                'config': {k: (list(v) if isinstance(v, tuple) else v)
+                           for k, v in (r.get('config') or {}).items()},
+            }
+            for r in results
+        ],
+    }
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump(report, f, indent=2)
+        f.write("\n")
+
+
+def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
+               results: Optional[List[dict]] = None) -> bool:
     """Profile a single test target and print the standard summary.
 
-    Returns True if the test passed, False otherwise.
+    Returns True if the test passed, False otherwise. When ``results`` is
+    given, the outcome is appended to it (even when the run fails early).
     """
+    entry: dict = {
+        'label': test_cmd.split('::', 1)[1] if '::' in test_cmd else os.path.basename(test_cmd),
+        'status': 'unknown',
+        'duration': None,
+        'csv_path': None,
+        'config': {},
+    }
+    if results is not None:
+        results.append(entry)
+
     if not debug and not quiet:
         print("Running test...")
 
@@ -920,34 +962,44 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir) -> bool:
         print("\n❌ CSV path not found in output (or file missing).")
         print("Raw output:")
         print(full_output)
+        entry['status'] = 'ERROR (no CSV)'
         sys.exit(1)
 
+    entry['csv_path'] = csv_path
     duration = safe_device_kernel_duration(csv_path)
     if duration is None:
         print("\n❌ Could not read DEVICE KERNEL DURATION from CSV.")
+        entry['status'] = 'ERROR (unreadable CSV)'
         sys.exit(1)
 
     test_info = extract_test_config_and_status(full_output, csv_path)
+    entry['duration'] = duration
+    entry['status'] = test_info['status']
+    entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
         dest = os.path.join(output_dir, os.path.basename(csv_path))
         shutil.copy2(csv_path, dest)
+        entry['copied'] = dest
         print(f"CSV copied to: {dest}")
 
     return test_info['status'] == 'PASSED'
 
 
-def run_per_case(name, cases, debug, quiet, output_dir) -> bool:
+def run_per_case(name, cases, debug, quiet, output_dir,
+                 results: Optional[List[dict]] = None) -> bool:
     """Profile each test case individually and print a per-case summary.
 
-    Returns True only if every case passed.
+    Returns True only if every case passed. Outcomes are appended to
+    ``results`` as each case finishes.
     """
     if not quiet:
         print(f"Found {len(cases)} test cases — profiling each individually.\n")
 
-    results: List[dict] = []
+    if results is None:
+        results = []
     for i, case in enumerate(cases, 1):
         # Use just the parametrization part as the profile-name suffix to avoid
         # repeating the method name (which is already in the base name).
@@ -994,7 +1046,7 @@ def main() -> None:
         print_help()
         sys.exit(0)
 
-    name, test_cmd, debug, custom_config, quiet, output_dir, no_split = parse_args(sys.argv[1:])
+    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(sys.argv[1:])
 
     # Operation-name runs map to a single (non-parametrized) test method, so
     # there's nothing to split — profile them directly.
@@ -1006,17 +1058,27 @@ def main() -> None:
             print("Collecting test cases...")
         cases = enumerate_test_cases(test_cmd, quiet=quiet)
 
+    results: List[dict] = []
     try:
         if len(cases) <= 1:
-            ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir)
+            ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir, results)
         else:
-            ok = run_per_case(name, cases, debug, quiet, output_dir)
+            ok = run_per_case(name, cases, debug, quiet, output_dir, results)
     except SystemExit:
         raise
     except Exception as e:
         logger.debug("Exception during result processing", exc_info=True)
         print(f"\n❌ Error processing results: {e}")
         sys.exit(1)
+    finally:
+        # Written on failures too, so CI always gets a report to inspect.
+        if json_path:
+            try:
+                write_json_report(json_path, name, results)
+                if not quiet:
+                    print(f"JSON report written to: {json_path}")
+            except OSError as e:
+                print(f"❌ Could not write JSON report to {json_path}: {e}")
 
     if not ok:
         sys.exit(1)

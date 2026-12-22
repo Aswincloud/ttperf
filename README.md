@@ -120,6 +120,7 @@ Options:
  --dram                Use DRAM memory (default)
  --l1                  Use L1 memory
  --output-dir DIR      Copy generated CSV to this directory
+ --json FILE           Also write the results as JSON to FILE (for CI/scripts)
  --no-split            Profile all parametrized cases in a single run
                        (default: each case is profiled individually)
 ```
@@ -127,6 +128,35 @@ Options:
 Exit codes: `0` when the profiled test passed (and for `--help`, `--version`,
 `--list-ops`), `1` when a test failed or no results could be read, `2` for an
 unknown option.
+
+### JSON report
+
+`--json FILE` writes a machine-readable summary alongside the normal output, so
+CI jobs don't have to scrape text. It is written even when the run fails.
+
+```bash
+ttperf --quiet add --json results/add.json
+```
+
+```json
+{
+  "ttperf_version": "0.2.1",
+  "profile": "test_add",
+  "ok": true,
+  "cases": [
+    {
+      "test": "TestEltwiseOperations::test_add",
+      "status": "PASSED",
+      "device_kernel_duration_ns": 1234567.89,
+      "csv_path": "/path/to/ops_perf_results.csv",
+      "copied_to": null,
+      "config": {"shape": "1, 1, 32, 32", "dtype": "bfloat16", "layout": "tile", "memory_config": "dram"}
+    }
+  ]
+}
+```
+
+Parametrized tests produce one entry per case; `ok` is true only if every case passed.
 
 ## ⚙️ Config File
 

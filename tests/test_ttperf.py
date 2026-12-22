@@ -570,11 +570,11 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     def test_abbreviated_config_flag_still_counts_as_custom(self):
-        (_, _, _, custom, _, _, _), _, _ = self._parse(["add", "--shap", "1,1,8,8"])
+        (_, _, _, custom, _, _, _, _), _, _ = self._parse(["add", "--shap", "1,1,8,8"])
         self.assertEqual(custom['shape'], (1, 1, 8, 8))
 
     def test_operation_without_config_is_not_custom(self):
-        (name, test_cmd, _, custom, _, output_dir, _), env, _ = self._parse(["add"])
+        (name, test_cmd, _, custom, _, output_dir, _, _), env, _ = self._parse(["add"])
         self.assertEqual(name, "test_add")
         self.assertTrue(test_cmd.endswith("test_eltwise_operations.py::TestEltwiseOperations::test_add"))
         self.assertIsNone(custom)
@@ -582,7 +582,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(env, {})
 
     def test_cli_flags_set_custom_config(self):
-        (_, _, _, custom, _, _, _), env, _ = self._parse(
+        (_, _, _, custom, _, _, _, _), env, _ = self._parse(
             ["add", "--shape", "1,1,64,64", "--dtype", "fp32", "--layout", "rm", "--l1"])
         self.assertEqual(custom, {'shape': (1, 1, 64, 64), 'dtype': 'float32',
                                   'layout': 'row_major', 'memory_config': 'l1'})
@@ -590,7 +590,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(env['TTPERF_CUSTOM_MEMORY_CONFIG'], "l1")
 
     def test_config_file_defaults_apply_without_cli_flags(self):
-        (_, _, _, custom, _, output_dir, _), env, _ = self._parse(
+        (_, _, _, custom, _, output_dir, _, _), env, _ = self._parse(
             ["relu"],
             file_config={'shape': [1, 1, 64, 64], 'dtype': 'float32', 'output_dir': '~/results'})
         self.assertEqual(custom['shape'], (1, 1, 64, 64))
@@ -600,13 +600,13 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(output_dir, os.path.expanduser('~/results'))
 
     def test_cli_flags_override_config_file(self):
-        (_, _, _, custom, _, _, _), _, _ = self._parse(
+        (_, _, _, custom, _, _, _, _), _, _ = self._parse(
             ["relu", "--dtype", "bf16"], file_config={'dtype': 'float32', 'layout': 'rm'})
         self.assertEqual(custom['dtype'], 'bfloat16')
         self.assertEqual(custom['layout'], 'row_major')
 
     def test_config_file_does_not_warn_for_test_files(self):
-        (_, test_cmd, _, custom, _, _, _), env, printed = self._parse(
+        (_, test_cmd, _, custom, _, _, _, _), env, printed = self._parse(
             ["tests/foo.py"], file_config={'dtype': 'float32'})
         self.assertEqual(test_cmd, "tests/foo.py")
         self.assertIsNone(custom)
@@ -761,3 +761,125 @@ class TestBundledOperationsFile(unittest.TestCase):
             self.assertEqual((cfg['min_val'], cfg['max_val']), (0, 31))
             self.assertEqual(module.get_operation_config('add')['shape'], [1, 1, 32, 32])
             self.assertTrue(callable(module.TestEltwiseOperations.test_bitwise_left_shift))
+
+
+# ---------------------------------------------------------------------------
+# main() end to end with a fake profiler — exit codes and the --json report
+# ---------------------------------------------------------------------------
+
+class TestMainWithFakeProfiler(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.json_path = os.path.join(self.tmp.name, 'out', 'report.json')
+
+    def _csv(self, name, durations):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(["DEVICE KERNEL DURATION [ns]", "OUTPUT_0_DATATYPE"])
+            for d in durations:
+                writer.writerow([d, "BFLOAT16"])
+        return path
+
+    def _run(self, argv, outputs, cases=None):
+        """Run main() with profile_one returning each of ``outputs`` in turn."""
+        import json
+        outputs = iter(outputs)
+        patches = [
+            patch.object(sys, 'argv', ['ttperf'] + argv),
+            patch.object(t, 'load_config_file', return_value={}),
+            patch.object(t, 'profile_one', side_effect=lambda *a, **k: next(outputs)),
+            patch('builtins.print'),
+        ]
+        if cases is not None:
+            patches.append(patch.object(t, 'enumerate_test_cases', return_value=cases))
+        code = 0
+        for p in patches:
+            p.start()
+        try:
+            t.main()
+        except SystemExit as e:
+            code = e.code
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        report = None
+        if os.path.exists(self.json_path):
+            with open(self.json_path) as f:
+                report = json.load(f)
+        return code, report
+
+    def test_passing_run_writes_report_and_exits_zero(self):
+        csv_path = self._csv('a.csv', [100.0, 50.5])
+        output = (f"x.py::test_thing PASSED\n==== 1 passed in 1.00s ====\n"
+                  f"OPs csv generated at: {csv_path}\n")
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path], [output])
+        self.assertEqual(code, 0)
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['profile'], 'test_thing')
+        self.assertEqual(len(report['cases']), 1)
+        case = report['cases'][0]
+        self.assertEqual(case['test'], 'test_thing')
+        self.assertEqual(case['status'], 'PASSED')
+        self.assertAlmostEqual(case['device_kernel_duration_ns'], 150.5)
+        self.assertEqual(case['csv_path'], csv_path)
+        self.assertEqual(case['config']['dtype'], 'bfloat16')
+
+    def test_failed_test_exits_one_and_report_says_so(self):
+        csv_path = self._csv('b.csv', [10.0])
+        output = f"==== 1 failed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path], [output])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'FAILED')
+
+    def test_missing_csv_still_writes_report(self):
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path],
+            ["profiler crashed\n"])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'ERROR (no CSV)')
+        self.assertIsNone(report['cases'][0]['device_kernel_duration_ns'])
+
+    def test_per_case_report_keeps_cases_separate(self):
+        csv_a = self._csv('c1.csv', [100.0])
+        csv_b = self._csv('c2.csv', [300.0])
+        outputs = [
+            f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_a}\n",
+            f"==== 1 failed in 1.00s ====\nOPs csv generated at: {csv_b}\n",
+        ]
+        cases = [{'cmd': 'tests/x.py::test_p[a]', 'label': 'test_p[a]'},
+                 {'cmd': 'tests/x.py::test_p[b]', 'label': 'test_p[b]'}]
+        code, report = self._run(
+            ['tests/x.py::test_p', '--json', self.json_path], outputs, cases=cases)
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual([c['test'] for c in report['cases']], ['test_p[a]', 'test_p[b]'])
+        self.assertEqual([c['status'] for c in report['cases']], ['PASSED', 'FAILED'])
+        self.assertEqual([c['device_kernel_duration_ns'] for c in report['cases']], [100.0, 300.0])
+
+    def test_operation_run_reports_custom_config(self):
+        csv_path = self._csv('d.csv', [42.0])
+        output = (f"test_eltwise_operations.py::TestEltwiseOperations::test_add PASSED\n"
+                  f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n")
+        with patch.dict(os.environ, {}, clear=False):
+            code, report = self._run(
+                ['add', '--shape', '1,1,64,64', '--l1', '--json', self.json_path], [output])
+            for key in [k for k in os.environ if k.startswith('TTPERF_CUSTOM_')]:
+                del os.environ[key]
+        self.assertEqual(code, 0)
+        cfg = report['cases'][0]['config']
+        self.assertEqual(cfg['shape'], [1, 1, 64, 64])
+        self.assertEqual(cfg['memory_config'], 'l1')
+
+    def test_no_report_without_flag(self):
+        csv_path = self._csv('e.csv', [1.0])
+        output = f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        code, report = self._run(['tests/x.py::test_thing', '--no-split'], [output])
+        self.assertEqual(code, 0)
+        self.assertIsNone(report)
