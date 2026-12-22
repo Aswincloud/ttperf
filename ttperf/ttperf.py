@@ -640,6 +640,69 @@ def extract_config_from_csv(csv_path: str) -> dict:
     return config
 
 
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
+_SUMMARY_OUTCOMES = {
+    'passed', 'failed', 'error', 'errors', 'skipped', 'xfailed', 'xpassed',
+    'warning', 'warnings', 'deselected', 'rerun',
+}
+
+
+def parse_pytest_summary(output: str) -> Optional[Dict[str, int]]:
+    """Return the outcome counts from pytest's final summary line, if present.
+
+    Looks for the last line shaped like ``== 1 failed, 2 passed in 3.21s ==``
+    (with or without the ``=`` rule) and returns e.g. ``{'failed': 1,
+    'passed': 2}``. Only that line is trusted, so numbers in device or test
+    logs ("2 failed sends", "0 errors") cannot be mistaken for the result.
+    """
+    for raw_line in reversed(output.splitlines()):
+        line = _ANSI_ESCAPE.sub('', raw_line).strip().strip('=').strip()
+        head, sep, _timing = line.rpartition(' in ')
+        if not sep or not head:
+            continue
+        counts: Dict[str, int] = {}
+        for part in head.split(','):
+            tokens = part.split()
+            if len(tokens) != 2 or not tokens[0].isdigit() or tokens[1] not in _SUMMARY_OUTCOMES:
+                counts = {}
+                break
+            counts[tokens[1].rstrip('s') if tokens[1] in ('errors', 'warnings') else tokens[1]] = int(tokens[0])
+        if counts:
+            return counts
+    return None
+
+
+def detect_test_status(output: str) -> str:
+    """Classify a profiler run as PASSED / FAILED / ERROR / SKIPPED / unknown."""
+    counts = parse_pytest_summary(output)
+    if counts is not None:
+        if counts.get('failed', 0) > 0:
+            return 'FAILED'
+        if counts.get('error', 0) > 0:
+            return 'ERROR'
+        if counts.get('passed', 0) > 0 or counts.get('xpassed', 0) > 0:
+            return 'PASSED'
+        if counts.get('skipped', 0) > 0 or counts.get('xfailed', 0) > 0:
+            return 'SKIPPED'
+        return 'unknown'
+
+    # No summary line (truncated or unusual output): fall back to scanning.
+    passed = re.search(r'(\d+) passed', output)
+    failed = re.search(r'(\d+) failed', output)
+    errored = re.search(r'(\d+) error', output)
+    if failed and int(failed.group(1)) > 0:
+        return 'FAILED'
+    if errored and int(errored.group(1)) > 0:
+        return 'ERROR'
+    if passed and int(passed.group(1)) > 0:
+        return 'PASSED'
+    if 'PASSED' in output:
+        return 'PASSED'
+    if 'FAILED' in output:
+        return 'FAILED'
+    return 'unknown'
+
+
 def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) -> dict:
     """Extract test configuration and pass/fail status from output and CSV."""
     result: dict = {
@@ -679,20 +742,7 @@ def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) 
     if result['test_name'].startswith('bitwise_') and not result['config'].get('dtype'):
         result['config']['dtype'] = 'int32'
 
-    # Prefer pytest's summary counts (robust against stray 'error' substrings).
-    passed = re.search(r'(\d+) passed', output)
-    failed = re.search(r'(\d+) failed', output)
-    errored = re.search(r'(\d+) error', output)
-    if failed and int(failed.group(1)) > 0:
-        result['status'] = 'FAILED'
-    elif errored and int(errored.group(1)) > 0:
-        result['status'] = 'ERROR'
-    elif passed and int(passed.group(1)) > 0:
-        result['status'] = 'PASSED'
-    elif 'PASSED' in output:
-        result['status'] = 'PASSED'
-    elif 'FAILED' in output:
-        result['status'] = 'FAILED'
+    result['status'] = detect_test_status(output)
 
     return result
 

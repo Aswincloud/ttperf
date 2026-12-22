@@ -245,6 +245,35 @@ class TestExtractTestConfigAndStatus(unittest.TestCase):
         result = t.extract_test_config_and_status(output)
         self.assertEqual(result['status'], 'FAILED')
 
+    def test_summary_line_beats_numbers_in_logs(self):
+        # Counts that appear in device/test logs must not decide the result.
+        output = ("INFO retried 2 failed sends\n"
+                  "WARN 3 errors corrected by ECC\n"
+                  "======== 1 passed, 2 warnings in 4.51s ========\n"
+                  "OPs csv generated at: /tmp/x.csv\n")
+        self.assertEqual(t.extract_test_config_and_status(output)['status'], 'PASSED')
+
+    def test_summary_error_after_zero_errors_log(self):
+        output = "link check: 0 errors\n=========== 1 error in 0.12s ===========\n"
+        self.assertEqual(t.extract_test_config_and_status(output)['status'], 'ERROR')
+
+    def test_summary_with_ansi_colours_and_multiple_outcomes(self):
+        output = "\x1b[31m==== \x1b[1m1 failed\x1b[0m, 3 passed, 1 skipped in 12.30s (0:00:12) ====\x1b[0m\n"
+        self.assertEqual(t.parse_pytest_summary(output), {'failed': 1, 'passed': 3, 'skipped': 1})
+        self.assertEqual(t.detect_test_status(output), 'FAILED')
+
+    def test_last_summary_line_wins(self):
+        output = "1 passed in 0.01s\nsome log\n=== 1 failed in 2.00s ===\n"
+        self.assertEqual(t.detect_test_status(output), 'FAILED')
+
+    def test_skipped_only_is_not_passed(self):
+        self.assertEqual(t.detect_test_status("==== 1 skipped in 0.02s ===="), 'SKIPPED')
+        self.assertEqual(t.detect_test_status("==== no tests ran in 0.02s ===="), 'unknown')
+
+    def test_non_summary_lines_are_ignored(self):
+        self.assertIsNone(t.parse_pytest_summary("loaded 4 kernels in 2 ms\nnothing else"))
+        self.assertIsNone(t.parse_pytest_summary(""))
+
 
 # ---------------------------------------------------------------------------
 # find_csv_path / safe_device_kernel_duration
