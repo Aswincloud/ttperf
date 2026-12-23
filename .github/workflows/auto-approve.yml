@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   approve:
-    uses: Aswincloud/.github/.github/workflows/auto-approve.yml@main
+    uses: Aswincloud/.github/.github/workflows/auto-approve.yml@e056fabd9e5a10d6f6e614065190190585af8c70 # v1.0.0
     # Pass ONLY the three secrets the reusable workflow declares — not
     # `secrets: inherit`, which would forward every org secret (Cloudflare,
     # Resend, PATs, ...) into a workflow that has no business seeing them.
