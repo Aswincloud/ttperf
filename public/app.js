@@ -149,6 +149,14 @@
   const filtersEl = document.getElementById("op-filters");
   const countEl = document.getElementById("ops-count");
   const emptyEl = document.getElementById("ops-empty");
+  const resetBtn = document.getElementById("ops-reset");
+  const moreEl = document.getElementById("ops-more");
+  const moreBtn = document.getElementById("ops-more-btn");
+
+  // On narrow screens the full grid is ~260 chips in two columns (a very long
+  // scroll before the install section), so start collapsed there.
+  const COLLAPSED_COUNT = 24;
+  let expanded = !window.matchMedia("(max-width: 860px)").matches;
 
   let allOps = [];
   let activeCat = "All";
@@ -166,15 +174,22 @@
       btn.className = "op-filter";
       btn.setAttribute("aria-pressed", String(cat === activeCat));
       btn.dataset.cat = cat;
-      btn.innerHTML = `${cat}<span class="cnt">${counts[cat]}</span>`;
-      btn.addEventListener("click", () => {
-        activeCat = cat;
-        filtersEl.querySelectorAll(".op-filter").forEach((b) =>
-          b.setAttribute("aria-pressed", String(b.dataset.cat === cat)));
-        render();
-      });
+      const cnt = document.createElement("span");
+      cnt.className = "cnt";
+      cnt.textContent = counts[cat];
+      btn.append(cat, cnt);
+      btn.addEventListener("click", () => setCategory(cat));
       filtersEl.appendChild(btn);
     });
+  }
+
+  function setCategory(cat) {
+    activeCat = cat;
+    if (filtersEl) {
+      filtersEl.querySelectorAll(".op-filter").forEach((b) =>
+        b.setAttribute("aria-pressed", String(b.dataset.cat === cat)));
+    }
+    render();
   }
 
   function render() {
@@ -186,9 +201,13 @@
       return catOk && qOk;
     });
 
-    grid.innerHTML = "";
+    // Only the unfiltered view is collapsed; any search or category shows all hits.
+    const collapsed = !expanded && !q && activeCat === "All" && matches.length > COLLAPSED_COUNT;
+    const visible = collapsed ? matches.slice(0, COLLAPSED_COUNT) : matches;
+
+    grid.replaceChildren();
     const frag = document.createDocumentFragment();
-    matches.forEach((o) => {
+    visible.forEach((o) => {
       const cmd = `ttperf ${o.name}`;
       const chip = document.createElement("button");
       chip.type = "button";
@@ -196,8 +215,13 @@
       chip.dataset.cat = o.category;
       chip.title = `${cmd}   ·   ${o.dtype}, ${o.layout}, ${o.shape}`;
       chip.setAttribute("aria-label", `Copy command ${cmd}`);
-      chip.innerHTML =
-        `<span class="op-name">${o.name}</span><span class="op-cat">${o.category}</span>`;
+      const nameEl = document.createElement("span");
+      nameEl.className = "op-name";
+      nameEl.textContent = o.name;
+      const catEl = document.createElement("span");
+      catEl.className = "op-cat";
+      catEl.textContent = o.category;
+      chip.append(nameEl, catEl);
       chip.addEventListener("click", async () => {
         const ok = await copyText(cmd);
         showToast(ok ? `Copied:  ${cmd}` : "Press Ctrl/Cmd+C to copy");
@@ -209,23 +233,51 @@
     grid.appendChild(frag);
 
     if (emptyEl) emptyEl.hidden = matches.length !== 0;
+    if (moreEl) moreEl.hidden = !collapsed;
+    if (moreBtn && collapsed) moreBtn.textContent = `Show all ${matches.length} operations`;
     if (countEl) {
-      countEl.innerHTML = `Showing <b>${matches.length}</b> of ${allOps.length} operations`;
+      const num = document.createElement("b");
+      num.textContent = visible.length;
+      countEl.classList.remove("is-error");
+      countEl.replaceChildren("Showing ", num, ` of ${allOps.length} operations`);
     }
   }
 
   if (search) {
     search.addEventListener("input", (e) => { query = e.target.value; render(); });
   }
+  if (moreBtn) {
+    moreBtn.addEventListener("click", () => {
+      expanded = true;
+      render();
+      // keep keyboard users in place: focus the first newly revealed chip
+      const next = grid && grid.children[COLLAPSED_COUNT];
+      if (next) next.focus({ preventScroll: true });
+    });
+  }
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      query = "";
+      if (search) { search.value = ""; search.focus(); }
+      setCategory("All");
+    });
+  }
 
+  if (countEl) countEl.textContent = "Loading operations…";
   fetch("/ops.json")
-    .then((r) => r.json())
+    .then((r) => {
+      if (!r.ok) throw new Error(`ops.json: HTTP ${r.status}`);
+      return r.json();
+    })
     .then((data) => {
       allOps = (data.operations || []).slice().sort((a, b) => a.name.localeCompare(b.name));
       buildFilters(allOps);
       render();
     })
     .catch(() => {
-      if (countEl) countEl.textContent = "Could not load operations list.";
+      if (!countEl) return;
+      countEl.classList.add("is-error");
+      countEl.textContent =
+        "Could not load the operations list. Reload the page, or run `ttperf --list-ops` to see it locally.";
     });
 })();

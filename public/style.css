@@ -13,7 +13,7 @@
   --line-2:     #2E3A45;
   --fg:         #E6EDF3;   /* primary text */
   --fg-dim:     #93A1AF;   /* secondary text */
-  --fg-faint:   #5C6B79;   /* tertiary / captions */
+  --fg-faint:   #7A8896;   /* tertiary / captions — ≥4.5:1 on every surface */
   --amber:      #FFC061;   /* THE accent — measurement readout only */
   --amber-deep: #E8A33D;
   --blue:       #6BA8FF;   /* links only */
@@ -255,7 +255,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   padding: 12px 14px;
 }
 #op-search::placeholder { color: var(--fg-faint); }
-#op-search:focus { outline: none; border-color: var(--amber); }
+#op-search:focus { outline: none; border-color: var(--amber); box-shadow: 0 0 0 2px var(--amber); }
 
 .op-filters { display: flex; gap: 8px; flex-wrap: wrap; }
 .op-filter {
@@ -265,7 +265,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 .op-filter:hover { border-color: var(--line-2); color: var(--fg); }
 .op-filter[aria-pressed="true"] { background: var(--amber); color: #1a1205; border-color: var(--amber); font-weight: 600; }
-.op-filter .cnt { opacity: .6; margin-left: 5px; }
+.op-filter .cnt { opacity: .8; margin-left: 5px; }
 
 .ops-count { font-family: var(--mono); font-size: 13px; color: var(--fg-faint); margin: 0 0 16px; }
 .ops-count b { color: var(--amber); }
@@ -294,7 +294,12 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .op-chip:hover::after { opacity: .7; }
 .op-chip.copied { border-color: var(--pass); }
 .op-chip.copied::after { content: "copied"; color: var(--pass); opacity: 1; }
-.ops-empty { font-family: var(--mono); color: var(--fg-faint); padding: 30px 0; }
+.ops-empty { font-family: var(--mono); color: var(--fg-dim); padding: 30px 0; }
+.ops-empty p { margin: 0 0 16px; }
+.ops-more { display: flex; justify-content: center; padding-top: 20px; }
+.ops-more[hidden] { display: none; }
+.ops-more .btn, .ops-empty .btn { font-size: 14px; padding: 10px 16px; }
+.ops-count.is-error { color: #FF8FA3; }
 
 /* ---------------------------- install ---------------------------- */
 .install-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 18px; }
@@ -323,6 +328,18 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .footer-links { display: flex; gap: 22px; font-family: var(--mono); font-size: 14px; }
 .footer-links a { color: var(--fg-dim); }
 .footer-links a:hover { color: var(--fg); }
+
+/* ---------------------------- 404 ---------------------------- */
+.notfound { max-width: 720px; margin: 0 auto; padding: 96px 28px 120px; }
+.notfound-title {
+  font-family: var(--mono); font-weight: 700; letter-spacing: -0.03em; line-height: 1.04;
+  font-size: clamp(34px, 6vw, 58px); margin: 0 0 28px; color: var(--fg);
+}
+.notfound-title .accent { color: var(--amber); }
+.notfound-term { font-size: 16px; margin-bottom: 26px; overflow-wrap: anywhere; }
+.notfound-err { color: #FF8FA3; font-size: 14.5px; margin-top: 6px; }
+.btn-plain::before { content: none; }
+.btn-plain:hover { text-decoration: none; }
 
 /* ---------------------------- toast ---------------------------- */
 .toast {

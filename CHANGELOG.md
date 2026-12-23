@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `--json FILE` writes a machine-readable report (status, device kernel duration, CSV path and config per case), also when the run fails
+
+### Security
+- Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
+- The bundled operations test file is always loaded from the installed package, never from the current directory
+
+### Fixed
+- `ttperf <operation>` no longer fails with `ModuleNotFoundError: pkg_resources` in environments with a current setuptools (or none at all, as in Python 3.12+ virtualenvs)
+- `bitwise_left_shift` / `bitwise_right_shift` were each defined twice in the bundled test file; the shadowing copies are removed so these operations use the common helper path and honour `--shape`, `--layout` and `--memory-config`
+- `--help`, `--version` and `--list-ops` no longer import pandas, so they return immediately
+- Pass/fail status (and the exit code) is taken from pytest's final summary line, so counts printed in device or test logs can no longer flip the result; all-skipped runs report `SKIPPED`
+- A `.ttperf.yaml` no longer crashes every command when PyYAML is not installed: flat `key: value` config files are read by a built-in parser, and a malformed config file produces a warning instead of a traceback
+- Defaults from `~/.ttperf.yaml` / `./.ttperf.yaml` are now applied to operation runs even when no config flag is passed on the command line
+- `shape` in the config file may be a YAML list; `~` in `output_dir` is expanded
+- Test paths containing spaces and parametrized ids containing spaces or quotes are profiled correctly
+- `ttperf --help` exits with status 0
+- Unknown options are rejected (exit status 2) instead of silently becoming the profile name
+- Shapes with zero or negative dimensions are rejected up front
+
 ## [0.1.6] - 2025-01-14
 
 ### Added

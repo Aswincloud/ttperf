@@ -4,9 +4,9 @@ import sys
 import os
 import subprocess
 import shutil
-import pandas as pd
 import re
 import ast
+import shlex
 import json
 import argparse
 import logging
@@ -31,13 +31,6 @@ def load_operation_configs() -> Dict:
         from importlib.resources import files
         config_text = files('ttperf').joinpath('data/operation_configs.json').read_text()
         return json.loads(config_text)
-    except Exception:
-        pass
-    try:
-        import pkg_resources
-        config_path = pkg_resources.resource_filename('ttperf', 'data/operation_configs.json')
-        with open(config_path, 'r') as f:
-            return json.load(f)
     except Exception:
         pass
     local_path = os.path.join(os.path.dirname(__file__), 'data', 'operation_configs.json')
@@ -69,19 +62,13 @@ def get_expected_config_for_operation(operation_name: str) -> dict:
 
 def get_test_file_path() -> str:
     """Get the path to the test_eltwise_operations.py file."""
-    try:
-        import pkg_resources
-        test_file = pkg_resources.resource_filename('ttperf', 'data/test_eltwise_operations.py')
-        if os.path.exists(test_file):
-            return test_file
-    except Exception:
-        pass
-
+    # The copy bundled with the package always wins. It is resolved relative to
+    # this module (no pkg_resources, which newer setuptools no longer ships), so
+    # a same-named file in the current directory can never shadow it.
     possible_paths = [
-        "test_eltwise_operations.py",
-        "ttperf/data/test_eltwise_operations.py",
-        os.path.join(os.path.dirname(__file__), "data", "test_eltwise_operations.py"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "test_eltwise_operations.py"),
         os.path.join(os.getcwd(), "test_eltwise_operations.py"),
+        os.path.join(os.getcwd(), "ttperf", "data", "test_eltwise_operations.py"),
         os.path.join(os.path.expanduser("~"), "ttperf", "test_eltwise_operations.py")
     ]
 
@@ -109,6 +96,7 @@ def extract_csv_path(output: str) -> str:
 
 def get_device_kernel_duration(csv_path: str) -> float:
     """Read the CSV and return the total DEVICE KERNEL DURATION."""
+    import pandas as pd  # deferred: keeps --help/--version/--list-ops fast
     df = pd.read_csv(csv_path)
     target_col = "DEVICE KERNEL DURATION [ns]"
     if target_col not in df.columns:
@@ -136,6 +124,7 @@ def safe_device_kernel_duration(csv_path: str) -> Optional[float]:
     make up that case's total device time.
     """
     try:
+        import pandas as pd
         df = pd.read_csv(csv_path)
         target_col = "DEVICE KERNEL DURATION [ns]"
         if target_col not in df.columns:
@@ -207,10 +196,17 @@ def get_test_method_for_operation(operation_name: str) -> Optional[str]:
     return operation_mapping.get(operation_name.lower())
 
 
-def parse_shape(shape_str: str) -> tuple:
-    """Parse shape string like '1,1,32,32' to tuple."""
+def parse_shape(shape_str) -> tuple:
+    """Parse a shape like '1,1,32,32' (or a YAML list [1, 1, 32, 32]) to a tuple."""
+    if isinstance(shape_str, (list, tuple)):
+        parts = [str(x) for x in shape_str]
+    else:
+        parts = str(shape_str).strip().strip('()[]').split(',')
     try:
-        return tuple(int(x.strip()) for x in shape_str.split(','))
+        shape = tuple(int(x.strip()) for x in parts)
+        if not shape or any(dim <= 0 for dim in shape):
+            raise ValueError("dimensions must be positive integers")
+        return shape
     except ValueError:
         print(f"❌ Invalid shape format: {shape_str}. Expected format: 1,1,32,32")
         sys.exit(1)
@@ -227,7 +223,7 @@ def validate_dtype(dtype_str: str) -> str:
         'int32': 'int32',
         'i32': 'int32'
     }
-    dtype_lower = dtype_str.lower()
+    dtype_lower = str(dtype_str).strip().lower()
     if dtype_lower in dtype_aliases:
         return dtype_aliases[dtype_lower]
     valid_options = sorted(set(dtype_aliases.keys()))
@@ -243,7 +239,7 @@ def validate_layout(layout_str: str) -> str:
         'rm': 'row_major',
         'rowmajor': 'row_major'
     }
-    layout_lower = layout_str.lower()
+    layout_lower = str(layout_str).strip().lower()
     if layout_lower in layout_aliases:
         return layout_aliases[layout_lower]
     valid_options = sorted(set(layout_aliases.keys()))
@@ -259,7 +255,7 @@ def validate_memory_config(memory_config_str: str) -> str:
         'dram_interleaved': 'dram',
         'l1_memory': 'l1'
     }
-    memory_config_lower = memory_config_str.lower()
+    memory_config_lower = str(memory_config_str).strip().lower()
     if memory_config_lower in memory_config_aliases:
         return memory_config_aliases[memory_config_lower]
     valid_options = sorted(set(memory_config_aliases.keys()))
@@ -294,8 +290,48 @@ def set_test_configuration(
             print(f"   Memory Config: {memory_config}")
 
 
+def parse_simple_config(text: str) -> dict:
+    """Parse the flat ``key: value`` config format without needing PyYAML.
+
+    Covers everything the documented ``.ttperf.yaml`` uses: one ``key: value``
+    per line, ``#`` comments, optional quotes, and ``[1, 1, 32, 32]`` lists
+    (kept as text; parse_shape understands them). An INI file with a
+    ``[defaults]`` section is also accepted, as in earlier versions.
+    """
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith('#')]
+    if lines and lines[0].startswith('[') and lines[0].endswith(']'):
+        import configparser
+        cp = configparser.ConfigParser()
+        cp.read_string(text)
+        return dict(cp['defaults']) if 'defaults' in cp else {}
+
+    config = {}
+    for line in lines:
+        if line in ('---', '...'):
+            continue
+        key, sep, value = line.partition(':')
+        key = key.strip()
+        if not sep or not key or ' ' in key:
+            raise ValueError(f"cannot parse line: {line!r}")
+        comment = value.find(' #')
+        if comment != -1:
+            value = value[:comment]
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if value and value.lower() not in ('null', '~'):
+            config[key] = value
+    return config
+
+
 def load_config_file() -> dict:
-    """Load defaults from ~/.ttperf.yaml or ./.ttperf.yaml if present."""
+    """Load defaults from ./.ttperf.yaml or ~/.ttperf.yaml if present.
+
+    Uses PyYAML when it is installed and a small built-in parser otherwise, so
+    the documented flat config works with a plain ``pip install ttperf``. A
+    broken config file is reported as a warning and never aborts the run.
+    """
     config = {}
     candidates = [
         os.path.join(os.getcwd(), '.ttperf.yaml'),
@@ -304,20 +340,19 @@ def load_config_file() -> dict:
     for path in candidates:
         if os.path.exists(path):
             try:
-                import yaml
                 with open(path, 'r') as f:
-                    loaded = yaml.safe_load(f)
-                    if isinstance(loaded, dict):
-                        config = loaded
-                        logger.debug("Loaded config from %s", path)
-            except ImportError:
-                # PyYAML not available; try configparser as fallback
-                import configparser
-                cp = configparser.ConfigParser()
-                cp.read(path)
-                if 'defaults' in cp:
-                    config = dict(cp['defaults'])
-                    logger.debug("Loaded config (ini) from %s", path)
+                    text = f.read()
+                try:
+                    import yaml
+                except ImportError:
+                    loaded = parse_simple_config(text)
+                else:
+                    loaded = yaml.safe_load(text)
+                if isinstance(loaded, dict):
+                    config = loaded
+                    logger.debug("Loaded config from %s", path)
+                elif loaded is not None:
+                    logger.warning("Ignoring config file %s: expected 'key: value' entries", path)
             except Exception as e:
                 logger.warning("Could not load config file %s: %s", path, e)
             break
@@ -354,6 +389,7 @@ Options:
   --dram                  Use DRAM memory (default)
   --l1                    Use L1 memory
   --output-dir DIR        Copy generated CSV to this directory after profiling
+  --json FILE             Also write the results as JSON to FILE (for CI/scripts)
   --no-split              Profile all parametrized cases in a single run
                           (default: each case is profiled individually)
 
@@ -443,7 +479,7 @@ def parse_args(argv: List[str]) -> Tuple:
 
     if "--help" in argv or "-h" in argv:
         print_help()
-        sys.exit(1)
+        sys.exit(0)
 
     if "--list-ops" in argv or "-l" in argv:
         print_supported_operations()
@@ -462,6 +498,7 @@ def parse_args(argv: List[str]) -> Tuple:
     parser.add_argument('--l1', action='store_const', const='l1', dest='memory_config')
     parser.add_argument('--output-dir', type=str, default=file_config.get('output_dir'))
     parser.add_argument('--no-split', action='store_true')
+    parser.add_argument('--json', dest='json_path', type=str, default=None)
 
     args, remaining = parser.parse_known_args(argv)
 
@@ -475,6 +512,12 @@ def parse_args(argv: List[str]) -> Tuple:
     test_cmd = None
     custom_config = None
     operation_name = None
+
+    unknown_flags = [arg for arg in remaining if arg.startswith('-') and not os.path.exists(arg)]
+    if unknown_flags:
+        print(f"❌ Unknown option: {unknown_flags[0]}")
+        print("   Run 'ttperf --help' to see the available options.")
+        sys.exit(2)
 
     for arg in remaining:
         if arg.endswith(".py") or "::" in arg or os.path.exists(arg):
@@ -498,13 +541,24 @@ def parse_args(argv: List[str]) -> Tuple:
     # on the command line. We can't rely on parsed args because --memory-config
     # defaults to 'dram', which would make every op run look custom.
     config_flag_prefixes = ('--shape', '--dtype', '--layout', '--memory-config', '--dram', '--l1')
+    # argparse also accepts unambiguous abbreviations (e.g. --shap), so match
+    # on the option name as a prefix of a config flag, not only exact tokens.
     user_passed_config = any(
-        tok == flag or tok.startswith(flag + '=')
-        for tok in argv for flag in config_flag_prefixes
+        len(opt) > 2 and flag.startswith(opt)
+        for opt in (tok.split('=', 1)[0] for tok in argv if tok.startswith('--'))
+        for flag in config_flag_prefixes
     )
+    # Defaults from ~/.ttperf.yaml / ./.ttperf.yaml count too, but only for
+    # operation runs: they must not trigger the "only works with operation
+    # names" warning every time a plain test file is profiled.
+    file_has_config = any(
+        file_config.get(key) is not None
+        for key in ('shape', 'dtype', 'layout', 'memory_config')
+    )
+    is_operation_run = bool(test_cmd and "test_eltwise_operations.py" in test_cmd)
 
-    if user_passed_config:
-        if test_cmd and "test_eltwise_operations.py" in test_cmd:
+    if user_passed_config or (file_has_config and is_operation_run):
+        if is_operation_run:
             shape = parse_shape(args.shape) if args.shape else (1, 1, 32, 32)
             dtype = validate_dtype(args.dtype) if args.dtype else "bfloat16"
             layout = validate_layout(args.layout) if args.layout else "tile"
@@ -530,14 +584,18 @@ def parse_args(argv: List[str]) -> Tuple:
         if not args.quiet:
             print(f"Auto-generated profile name: {name}")
 
-    return name, test_cmd, args.debug, custom_config, args.quiet, args.output_dir, args.no_split
+    output_dir = os.path.expanduser(str(args.output_dir)) if args.output_dir else None
+
+    json_path = os.path.expanduser(str(args.json_path)) if args.json_path else None
+
+    return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split, json_path
 
 
 def find_tt_metal_path() -> str:
     """Find tt-metal directory path in order of preference."""
     pythonpath = os.environ.get('PYTHONPATH', '')
     if pythonpath:
-        for path in pythonpath.split(':'):
+        for path in pythonpath.split(os.pathsep):
             if 'tt-metal' in path:
                 if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
                     if os.path.exists(path) and os.path.isdir(path):
@@ -548,17 +606,26 @@ def find_tt_metal_path() -> str:
 
     cwd = os.getcwd()
     current = cwd
-    while current != '/':
+    while True:
         if os.path.basename(current) == 'tt-metal':
             return current
-        current = os.path.dirname(current)
+        parent = os.path.dirname(current)
+        if parent == current:  # reached the filesystem root
+            break
+        current = parent
 
     return cwd
 
 
 def build_profile_command(name: str, test_cmd: str) -> str:
-    """Build the tracy profile command string."""
-    name_arg = f"-n {name}" if name else ""
+    """Build the tracy profile command string.
+
+    Every user-controlled piece (tool path, profile name, test target) is
+    shell-quoted, so paths with spaces and parametrized ids such as
+    ``test_x[a b]`` reach pytest intact and nothing in them is interpreted by
+    the shell. Plain names and paths are left exactly as they were.
+    """
+    name_arg = f"-n {shlex.quote(name)} " if name else ""
     tt_metal_path = find_tt_metal_path()
 
     tracy_tool = os.path.join(tt_metal_path, "tools", "tracy", "profile_this.py")
@@ -571,13 +638,15 @@ def build_profile_command(name: str, test_cmd: str) -> str:
         print(f"      - Add tt-metal to PYTHONPATH: export PYTHONPATH=/path/to/tt-metal")
         print(f"      - Run from within tt-metal directory: cd /path/to/tt-metal")
 
-    return f"{tracy_tool} {name_arg} -c \"pytest {test_cmd}\""
+    inner_cmd = f"pytest {shlex.quote(test_cmd)}"
+    return f"{shlex.quote(tracy_tool)} {name_arg}-c {shlex.quote(inner_cmd)}"
 
 
 def extract_config_from_csv(csv_path: str) -> dict:
     """Extract test configuration from the CSV file."""
     config: dict = {}
     try:
+        import pandas as pd
         df = pd.read_csv(csv_path)
         if len(df) > 0:
             row = df.iloc[0]
@@ -612,6 +681,69 @@ def extract_config_from_csv(csv_path: str) -> dict:
         logger.warning("Could not extract config from CSV: %s", e)
 
     return config
+
+
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
+_SUMMARY_OUTCOMES = {
+    'passed', 'failed', 'error', 'errors', 'skipped', 'xfailed', 'xpassed',
+    'warning', 'warnings', 'deselected', 'rerun',
+}
+
+
+def parse_pytest_summary(output: str) -> Optional[Dict[str, int]]:
+    """Return the outcome counts from pytest's final summary line, if present.
+
+    Looks for the last line shaped like ``== 1 failed, 2 passed in 3.21s ==``
+    (with or without the ``=`` rule) and returns e.g. ``{'failed': 1,
+    'passed': 2}``. Only that line is trusted, so numbers in device or test
+    logs ("2 failed sends", "0 errors") cannot be mistaken for the result.
+    """
+    for raw_line in reversed(output.splitlines()):
+        line = _ANSI_ESCAPE.sub('', raw_line).strip().strip('=').strip()
+        head, sep, _timing = line.rpartition(' in ')
+        if not sep or not head:
+            continue
+        counts: Dict[str, int] = {}
+        for part in head.split(','):
+            tokens = part.split()
+            if len(tokens) != 2 or not tokens[0].isdigit() or tokens[1] not in _SUMMARY_OUTCOMES:
+                counts = {}
+                break
+            counts[tokens[1].rstrip('s') if tokens[1] in ('errors', 'warnings') else tokens[1]] = int(tokens[0])
+        if counts:
+            return counts
+    return None
+
+
+def detect_test_status(output: str) -> str:
+    """Classify a profiler run as PASSED / FAILED / ERROR / SKIPPED / unknown."""
+    counts = parse_pytest_summary(output)
+    if counts is not None:
+        if counts.get('failed', 0) > 0:
+            return 'FAILED'
+        if counts.get('error', 0) > 0:
+            return 'ERROR'
+        if counts.get('passed', 0) > 0 or counts.get('xpassed', 0) > 0:
+            return 'PASSED'
+        if counts.get('skipped', 0) > 0 or counts.get('xfailed', 0) > 0:
+            return 'SKIPPED'
+        return 'unknown'
+
+    # No summary line (truncated or unusual output): fall back to scanning.
+    passed = re.search(r'(\d+) passed', output)
+    failed = re.search(r'(\d+) failed', output)
+    errored = re.search(r'(\d+) error', output)
+    if failed and int(failed.group(1)) > 0:
+        return 'FAILED'
+    if errored and int(errored.group(1)) > 0:
+        return 'ERROR'
+    if passed and int(passed.group(1)) > 0:
+        return 'PASSED'
+    if 'PASSED' in output:
+        return 'PASSED'
+    if 'FAILED' in output:
+        return 'FAILED'
+    return 'unknown'
 
 
 def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) -> dict:
@@ -653,20 +785,7 @@ def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) 
     if result['test_name'].startswith('bitwise_') and not result['config'].get('dtype'):
         result['config']['dtype'] = 'int32'
 
-    # Prefer pytest's summary counts (robust against stray 'error' substrings).
-    passed = re.search(r'(\d+) passed', output)
-    failed = re.search(r'(\d+) failed', output)
-    errored = re.search(r'(\d+) error', output)
-    if failed and int(failed.group(1)) > 0:
-        result['status'] = 'FAILED'
-    elif errored and int(errored.group(1)) > 0:
-        result['status'] = 'ERROR'
-    elif passed and int(passed.group(1)) > 0:
-        result['status'] = 'PASSED'
-    elif 'PASSED' in output:
-        result['status'] = 'PASSED'
-    elif 'FAILED' in output:
-        result['status'] = 'FAILED'
+    result['status'] = detect_test_status(output)
 
     return result
 
@@ -739,13 +858,15 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
 
     # Override addopts (tt-metal sets -vvs, which forces the verbose tree view)
     # so --collect-only -q emits flat, parseable node ids.
-    collect_cmd = (
-        f'python3 -m pytest "{test_cmd}" --collect-only -q '
-        f'-o addopts="" -p no:cacheprovider'
-    )
+    # Passed as an argument list (no shell), so the test path is never
+    # interpreted by a shell, whatever characters it contains.
+    collect_cmd = [
+        'python3', '-m', 'pytest', test_cmd, '--collect-only', '-q',
+        '-o', 'addopts=', '-p', 'no:cacheprovider',
+    ]
     try:
         result = subprocess.run(
-            collect_cmd, shell=True, capture_output=True, text=True, timeout=600
+            collect_cmd, capture_output=True, text=True, timeout=600
         )
     except Exception as e:
         logger.debug("Test collection failed: %s", e)
@@ -795,7 +916,7 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
     except KeyboardInterrupt:
         process.terminate()
         print("❌ Aborted.")
-        sys.exit(1)
+        sys.exit(130)
 
     process.wait()
     return "".join(output_lines)
@@ -827,11 +948,49 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     print("=" * 60)
 
 
-def run_single(name, test_cmd, debug, custom_config, quiet, output_dir) -> bool:
+def write_json_report(path: str, name: str, results: List[dict]) -> None:
+    """Write a machine-readable summary of a run (one entry per profiled case)."""
+    report = {
+        'ttperf_version': __version__,
+        'profile': name,
+        'ok': bool(results) and all(r.get('status') == 'PASSED' for r in results),
+        'cases': [
+            {
+                'test': r.get('label'),
+                'status': r.get('status', 'unknown'),
+                'device_kernel_duration_ns': r.get('duration'),
+                'csv_path': r.get('csv_path'),
+                'copied_to': r.get('copied'),
+                'config': {k: (list(v) if isinstance(v, tuple) else v)
+                           for k, v in (r.get('config') or {}).items()},
+            }
+            for r in results
+        ],
+    }
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump(report, f, indent=2)
+        f.write("\n")
+
+
+def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
+               results: Optional[List[dict]] = None) -> bool:
     """Profile a single test target and print the standard summary.
 
-    Returns True if the test passed, False otherwise.
+    Returns True if the test passed, False otherwise. When ``results`` is
+    given, the outcome is appended to it (even when the run fails early).
     """
+    entry: dict = {
+        'label': test_cmd.split('::', 1)[1] if '::' in test_cmd else os.path.basename(test_cmd),
+        'status': 'unknown',
+        'duration': None,
+        'csv_path': None,
+        'config': {},
+    }
+    if results is not None:
+        results.append(entry)
+
     if not debug and not quiet:
         print("Running test...")
 
@@ -842,34 +1001,44 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir) -> bool:
         print("\n❌ CSV path not found in output (or file missing).")
         print("Raw output:")
         print(full_output)
+        entry['status'] = 'ERROR (no CSV)'
         sys.exit(1)
 
+    entry['csv_path'] = csv_path
     duration = safe_device_kernel_duration(csv_path)
     if duration is None:
         print("\n❌ Could not read DEVICE KERNEL DURATION from CSV.")
+        entry['status'] = 'ERROR (unreadable CSV)'
         sys.exit(1)
 
     test_info = extract_test_config_and_status(full_output, csv_path)
+    entry['duration'] = duration
+    entry['status'] = test_info['status']
+    entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
         dest = os.path.join(output_dir, os.path.basename(csv_path))
         shutil.copy2(csv_path, dest)
+        entry['copied'] = dest
         print(f"CSV copied to: {dest}")
 
     return test_info['status'] == 'PASSED'
 
 
-def run_per_case(name, cases, debug, quiet, output_dir) -> bool:
+def run_per_case(name, cases, debug, quiet, output_dir,
+                 results: Optional[List[dict]] = None) -> bool:
     """Profile each test case individually and print a per-case summary.
 
-    Returns True only if every case passed.
+    Returns True only if every case passed. Outcomes are appended to
+    ``results`` as each case finishes.
     """
     if not quiet:
         print(f"Found {len(cases)} test cases — profiling each individually.\n")
 
-    results: List[dict] = []
+    if results is None:
+        results = []
     for i, case in enumerate(cases, 1):
         # Use just the parametrization part as the profile-name suffix to avoid
         # repeating the method name (which is already in the base name).
@@ -916,7 +1085,7 @@ def main() -> None:
         print_help()
         sys.exit(0)
 
-    name, test_cmd, debug, custom_config, quiet, output_dir, no_split = parse_args(sys.argv[1:])
+    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(sys.argv[1:])
 
     # Operation-name runs map to a single (non-parametrized) test method, so
     # there's nothing to split — profile them directly.
@@ -928,17 +1097,27 @@ def main() -> None:
             print("Collecting test cases...")
         cases = enumerate_test_cases(test_cmd, quiet=quiet)
 
+    results: List[dict] = []
     try:
         if len(cases) <= 1:
-            ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir)
+            ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir, results)
         else:
-            ok = run_per_case(name, cases, debug, quiet, output_dir)
+            ok = run_per_case(name, cases, debug, quiet, output_dir, results)
     except SystemExit:
         raise
     except Exception as e:
         logger.debug("Exception during result processing", exc_info=True)
         print(f"\n❌ Error processing results: {e}")
         sys.exit(1)
+    finally:
+        # Written on failures too, so CI always gets a report to inspect.
+        if json_path:
+            try:
+                write_json_report(json_path, name, results)
+                if not quiet:
+                    print(f"JSON report written to: {json_path}")
+            except OSError as e:
+                print(f"❌ Could not write JSON report to {json_path}: {e}")
 
     if not ok:
         sys.exit(1)

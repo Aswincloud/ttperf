@@ -1120,22 +1120,6 @@
       "dtype": "float32",
       "layout": "tile",
       "values": "mixed"
-    },
-    "bitwise_left_shift": {
-      "shape": [1, 1, 32, 32],
-      "dtype": "int32",
-      "layout": "tile",
-      "values": "random",
-      "min_val": 0,
-      "max_val": 31
-    },
-    "bitwise_right_shift": {
-      "shape": [1, 1, 32, 32],
-      "dtype": "int32",
-      "layout": "tile",
-      "values": "random",
-      "min_val": 0,
-      "max_val": 31
     }
   }
 } 

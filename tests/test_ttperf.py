@@ -182,29 +182,64 @@ class TestLoadConfigFile(unittest.TestCase):
             result = t.load_config_file()
         self.assertEqual(result, {})
 
-    def test_loads_yaml_when_present(self):
-        yaml_content = "shape: 1,1,64,64\ndtype: float32\n"
-        with tempfile.NamedTemporaryFile(suffix='.yaml', delete=False, mode='w') as f:
-            f.write(yaml_content)
-            f.flush()
-            fname = f.name
+    def _load_from(self, content, without_yaml=False):
+        """Run load_config_file() in a temp cwd holding a .ttperf.yaml."""
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, '.ttperf.yaml'), 'w') as f:
+                f.write(content)
+            os.chdir(tmp)
+            try:
+                if without_yaml:
+                    # None in sys.modules makes `import yaml` raise ImportError
+                    with patch.dict(sys.modules, {'yaml': None}):
+                        return t.load_config_file()
+                return t.load_config_file()
+            finally:
+                os.chdir(old_cwd)
 
+    DOCUMENTED = ("# ~/.ttperf.yaml\n"
+                  "shape: 1,1,64,64\n"
+                  "dtype: float32   # trailing comment\n"
+                  "layout: 'tile'\n"
+                  "memory_config: l1\n"
+                  "output_dir: ./results\n")
+
+    def test_loads_yaml_when_present(self):
         try:
-            # Temporarily redirect config search to our temp file
-            with patch.object(t, 'load_config_file', wraps=t.load_config_file):
-                with patch('os.path.exists') as mock_exists:
-                    mock_exists.side_effect = lambda p: p == fname or os.path.exists(p)
-                    # Directly call yaml loading logic
-                    try:
-                        import yaml
-                        with open(fname) as yf:
-                            loaded = yaml.safe_load(yf)
-                        self.assertIn('shape', loaded)
-                        self.assertEqual(loaded['dtype'], 'float32')
-                    except ImportError:
-                        self.skipTest("PyYAML not installed")
-        finally:
-            os.unlink(fname)
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        result = self._load_from(self.DOCUMENTED)
+        self.assertEqual(result['shape'], '1,1,64,64')
+        self.assertEqual(result['dtype'], 'float32')
+        self.assertEqual(result['output_dir'], './results')
+
+    def test_documented_config_loads_without_pyyaml(self):
+        # A plain `pip install ttperf` has no PyYAML; this used to crash.
+        result = self._load_from(self.DOCUMENTED, without_yaml=True)
+        self.assertEqual(result, {
+            'shape': '1,1,64,64', 'dtype': 'float32', 'layout': 'tile',
+            'memory_config': 'l1', 'output_dir': './results',
+        })
+
+    def test_list_shape_without_pyyaml_is_usable(self):
+        result = self._load_from("shape: [1, 1, 8, 8]\n", without_yaml=True)
+        self.assertEqual(t.parse_shape(result['shape']), (1, 1, 8, 8))
+
+    def test_ini_defaults_section_still_supported_without_pyyaml(self):
+        result = self._load_from("[defaults]\ndtype = int32\n", without_yaml=True)
+        self.assertEqual(result, {'dtype': 'int32'})
+
+    def test_broken_config_warns_instead_of_crashing(self):
+        for without_yaml in (True, False):
+            with self.assertLogs(t.logger, level='WARNING'):
+                result = self._load_from("shape: [1, 1\n  nested:\n- what\n", without_yaml=without_yaml)
+            self.assertEqual(result, {})
+
+    def test_non_mapping_config_is_ignored(self):
+        with self.assertLogs(t.logger, level='WARNING'):
+            self.assertEqual(self._load_from("- just\n- a list\n"), {})
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +279,35 @@ class TestExtractTestConfigAndStatus(unittest.TestCase):
         output = "1 failed, 2 passed in 3.0s"
         result = t.extract_test_config_and_status(output)
         self.assertEqual(result['status'], 'FAILED')
+
+    def test_summary_line_beats_numbers_in_logs(self):
+        # Counts that appear in device/test logs must not decide the result.
+        output = ("INFO retried 2 failed sends\n"
+                  "WARN 3 errors corrected by ECC\n"
+                  "======== 1 passed, 2 warnings in 4.51s ========\n"
+                  "OPs csv generated at: /tmp/x.csv\n")
+        self.assertEqual(t.extract_test_config_and_status(output)['status'], 'PASSED')
+
+    def test_summary_error_after_zero_errors_log(self):
+        output = "link check: 0 errors\n=========== 1 error in 0.12s ===========\n"
+        self.assertEqual(t.extract_test_config_and_status(output)['status'], 'ERROR')
+
+    def test_summary_with_ansi_colours_and_multiple_outcomes(self):
+        output = "\x1b[31m==== \x1b[1m1 failed\x1b[0m, 3 passed, 1 skipped in 12.30s (0:00:12) ====\x1b[0m\n"
+        self.assertEqual(t.parse_pytest_summary(output), {'failed': 1, 'passed': 3, 'skipped': 1})
+        self.assertEqual(t.detect_test_status(output), 'FAILED')
+
+    def test_last_summary_line_wins(self):
+        output = "1 passed in 0.01s\nsome log\n=== 1 failed in 2.00s ===\n"
+        self.assertEqual(t.detect_test_status(output), 'FAILED')
+
+    def test_skipped_only_is_not_passed(self):
+        self.assertEqual(t.detect_test_status("==== 1 skipped in 0.02s ===="), 'SKIPPED')
+        self.assertEqual(t.detect_test_status("==== no tests ran in 0.02s ===="), 'unknown')
+
+    def test_non_summary_lines_are_ignored(self):
+        self.assertIsNone(t.parse_pytest_summary("loaded 4 kernels in 2 ms\nnothing else"))
+        self.assertIsNone(t.parse_pytest_summary(""))
 
 
 # ---------------------------------------------------------------------------
@@ -407,3 +471,450 @@ class TestVersion(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Command construction — everything user-controlled must be shell-quoted
+# ---------------------------------------------------------------------------
+
+class TestBuildProfileCommand(unittest.TestCase):
+
+    def _build(self, name, test_cmd):
+        import shlex
+        with patch.object(t, 'find_tt_metal_path', return_value='/opt/tt-metal'), \
+             patch('os.path.exists', return_value=True):
+            cmd = t.build_profile_command(name, test_cmd)
+        return cmd, shlex.split(cmd)
+
+    def test_plain_command_is_unchanged(self):
+        cmd, _ = self._build("my_profile", "tests/foo.py::test_bar")
+        self.assertEqual(
+            cmd,
+            "/opt/tt-metal/tools/tracy/profile_this.py -n my_profile "
+            "-c 'pytest tests/foo.py::test_bar'",
+        )
+
+    def test_spaces_and_brackets_survive_as_single_arguments(self):
+        import shlex
+        target = "my tests/foo.py::test_bar[a b-1]"
+        _, argv = self._build("my profile", target)
+        self.assertEqual(argv[:3], ["/opt/tt-metal/tools/tracy/profile_this.py", "-n", "my profile"])
+        self.assertEqual(argv[3], "-c")
+        self.assertEqual(len(argv), 5)
+        # The inner command is itself parsed by a shell inside the profiler.
+        self.assertEqual(shlex.split(argv[4]), ["pytest", target])
+
+    def test_shell_metacharacters_are_not_interpreted(self):
+        import shlex
+        target = 'tests/foo.py::test_bar["x"; $(touch nope) `id`]'
+        _, argv = self._build("n; echo hi", target)
+        self.assertEqual(argv[2], "n; echo hi")
+        self.assertEqual(len(argv), 5)
+        self.assertEqual(shlex.split(argv[4]), ["pytest", target])
+
+    def test_tool_path_with_spaces_is_quoted(self):
+        import shlex
+        with patch.object(t, 'find_tt_metal_path', return_value='/opt/my dir/tt-metal'), \
+             patch('os.path.exists', return_value=True):
+            cmd = t.build_profile_command("p", "tests/foo.py")
+        self.assertEqual(shlex.split(cmd)[0], "/opt/my dir/tt-metal/tools/tracy/profile_this.py")
+
+
+class TestEnumerateDoesNotUseShell(unittest.TestCase):
+
+    def test_collection_passes_an_argument_list(self):
+        fake = MagicMock(stdout="")
+        target = 'tests/foo.py::TestX::test_bar"; touch nope; "'
+        with patch('subprocess.run', return_value=fake) as run:
+            t.enumerate_test_cases(target)
+        args, kwargs = run.call_args
+        self.assertIsInstance(args[0], list)
+        self.assertIn(target, args[0])
+        self.assertFalse(kwargs.get('shell', False))
+
+
+# ---------------------------------------------------------------------------
+# Bundled test file lookup
+# ---------------------------------------------------------------------------
+
+class TestGetTestFilePath(unittest.TestCase):
+
+    def test_packaged_file_wins_over_current_directory(self):
+        packaged = os.path.join(os.path.dirname(os.path.abspath(t.__file__)),
+                                'data', 'test_eltwise_operations.py')
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, 'test_eltwise_operations.py'), 'w') as f:
+                f.write("class TestEltwiseOperations:\n    def test_bogus(self): pass\n")
+            os.chdir(tmp)
+            try:
+                self.assertEqual(t.get_test_file_path(), packaged)
+                self.assertFalse(t.is_operation_name('bogus'))
+                self.assertTrue(t.is_operation_name('add'))
+            finally:
+                os.chdir(old_cwd)
+
+
+# ---------------------------------------------------------------------------
+# parse_shape
+# ---------------------------------------------------------------------------
+
+class TestParseShapeEdgeCases(unittest.TestCase):
+
+    def test_accepts_yaml_list(self):
+        self.assertEqual(t.parse_shape([1, 1, 64, 64]), (1, 1, 64, 64))
+
+    def test_accepts_parenthesised_string(self):
+        self.assertEqual(t.parse_shape("(1, 1, 8, 8)"), (1, 1, 8, 8))
+
+    def test_rejects_non_positive_dimensions(self):
+        for bad in ("1,1,0,32", "1,1,-4,32", ""):
+            with self.assertRaises(SystemExit), patch('builtins.print'):
+                t.parse_shape(bad)
+
+
+# ---------------------------------------------------------------------------
+# parse_args
+# ---------------------------------------------------------------------------
+
+class TestParseArgs(unittest.TestCase):
+
+    def _parse(self, argv, file_config=None):
+        with patch.object(t, 'load_config_file', return_value=file_config or {}), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch('builtins.print') as mock_print:
+            for key in list(os.environ):
+                if key.startswith('TTPERF_CUSTOM_'):
+                    del os.environ[key]
+            result = t.parse_args(argv)
+            env = {k: v for k, v in os.environ.items() if k.startswith('TTPERF_CUSTOM_')}
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        return result, env, printed
+
+    def test_help_exits_zero(self):
+        for flag in ("--help", "-h"):
+            with self.assertRaises(SystemExit) as cm, patch('builtins.print'), \
+                 patch.object(t, 'load_config_file', return_value={}):
+                t.parse_args([flag])
+            self.assertEqual(cm.exception.code, 0)
+
+    def test_unknown_option_is_rejected(self):
+        with self.assertRaises(SystemExit) as cm, patch('builtins.print'), \
+             patch.object(t, 'load_config_file', return_value={}):
+            t.parse_args(["add", "--bogus"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_abbreviated_config_flag_still_counts_as_custom(self):
+        (_, _, _, custom, _, _, _, _), _, _ = self._parse(["add", "--shap", "1,1,8,8"])
+        self.assertEqual(custom['shape'], (1, 1, 8, 8))
+
+    def test_operation_without_config_is_not_custom(self):
+        (name, test_cmd, _, custom, _, output_dir, _, _), env, _ = self._parse(["add"])
+        self.assertEqual(name, "test_add")
+        self.assertTrue(test_cmd.endswith("test_eltwise_operations.py::TestEltwiseOperations::test_add"))
+        self.assertIsNone(custom)
+        self.assertIsNone(output_dir)
+        self.assertEqual(env, {})
+
+    def test_cli_flags_set_custom_config(self):
+        (_, _, _, custom, _, _, _, _), env, _ = self._parse(
+            ["add", "--shape", "1,1,64,64", "--dtype", "fp32", "--layout", "rm", "--l1"])
+        self.assertEqual(custom, {'shape': (1, 1, 64, 64), 'dtype': 'float32',
+                                  'layout': 'row_major', 'memory_config': 'l1'})
+        self.assertEqual(env['TTPERF_CUSTOM_SHAPE'], "(1, 1, 64, 64)")
+        self.assertEqual(env['TTPERF_CUSTOM_MEMORY_CONFIG'], "l1")
+
+    def test_config_file_defaults_apply_without_cli_flags(self):
+        (_, _, _, custom, _, output_dir, _, _), env, _ = self._parse(
+            ["relu"],
+            file_config={'shape': [1, 1, 64, 64], 'dtype': 'float32', 'output_dir': '~/results'})
+        self.assertEqual(custom['shape'], (1, 1, 64, 64))
+        self.assertEqual(custom['dtype'], 'float32')
+        self.assertEqual(custom['layout'], 'tile')
+        self.assertEqual(env['TTPERF_CUSTOM_DTYPE'], 'float32')
+        self.assertEqual(output_dir, os.path.expanduser('~/results'))
+
+    def test_cli_flags_override_config_file(self):
+        (_, _, _, custom, _, _, _, _), _, _ = self._parse(
+            ["relu", "--dtype", "bf16"], file_config={'dtype': 'float32', 'layout': 'rm'})
+        self.assertEqual(custom['dtype'], 'bfloat16')
+        self.assertEqual(custom['layout'], 'row_major')
+
+    def test_config_file_does_not_warn_for_test_files(self):
+        (_, test_cmd, _, custom, _, _, _, _), env, printed = self._parse(
+            ["tests/foo.py"], file_config={'dtype': 'float32'})
+        self.assertEqual(test_cmd, "tests/foo.py")
+        self.assertIsNone(custom)
+        self.assertEqual(env, {})
+        self.assertNotIn("Warning", printed)
+
+
+# ---------------------------------------------------------------------------
+# find_tt_metal_path
+# ---------------------------------------------------------------------------
+
+class TestFindTtMetalPath(unittest.TestCase):
+
+    def test_uses_pythonpath_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, 'tt-metal')
+            os.makedirs(root)
+            with patch.dict(os.environ, {'PYTHONPATH': os.pathsep.join(['/somewhere/else', root])}):
+                self.assertEqual(t.find_tt_metal_path(), root)
+
+    def test_walks_up_from_cwd_and_terminates(self):
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = os.path.join(tmp, 'tt-metal', 'a', 'b')
+            os.makedirs(nested)
+            try:
+                with patch.dict(os.environ, {'PYTHONPATH': ''}):
+                    os.chdir(nested)
+                    self.assertEqual(os.path.realpath(t.find_tt_metal_path()),
+                                     os.path.realpath(os.path.join(tmp, 'tt-metal')))
+                    os.chdir(tmp)
+                    self.assertEqual(os.path.realpath(t.find_tt_metal_path()),
+                                     os.path.realpath(tmp))
+            finally:
+                os.chdir(old_cwd)
+
+
+# ---------------------------------------------------------------------------
+# Website data — public/ops.json must match what the CLI exposes
+# ---------------------------------------------------------------------------
+
+class TestSiteOpsInSync(unittest.TestCase):
+
+    REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+
+    def _load(self):
+        import json
+        path = os.path.join(self.REPO_ROOT, 'public', 'ops.json')
+        if not os.path.exists(path):
+            self.skipTest("public/ops.json not present (installed package, not a checkout)")
+        with open(path) as f:
+            return json.load(f)
+
+    def test_ops_json_matches_cli_operation_list(self):
+        data = self._load()
+        site_ops = sorted(op['name'] for op in data['operations'])
+        cli_ops = sorted(t.get_operation_test_mapping().keys())
+        self.assertEqual(site_ops, cli_ops,
+                         "public/ops.json is stale — run: python3 web/generate_ops.py")
+        self.assertEqual(data['count'], len(cli_ops))
+
+    def test_ops_json_configs_match_cli(self):
+        data = self._load()
+        for op in data['operations']:
+            cfg = t.get_operation_config(op['name'])
+            self.assertEqual(op['dtype'], cfg['dtype'], op['name'])
+            self.assertEqual(op['layout'], cfg['layout'], op['name'])
+            self.assertEqual(op['shape'], "x".join(str(d) for d in cfg['shape']), op['name'])
+
+
+# ---------------------------------------------------------------------------
+# Bundled operations test file — static checks (it needs ttnn hardware to run)
+# ---------------------------------------------------------------------------
+
+class TestBundledOperationsFile(unittest.TestCase):
+
+    DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(t.__file__)), 'data')
+    TEST_FILE = os.path.join(DATA_DIR, 'test_eltwise_operations.py')
+    CONFIG_FILE = os.path.join(DATA_DIR, 'operation_configs.json')
+
+    def _tree(self):
+        import ast
+        with open(self.TEST_FILE) as f:
+            return ast, ast.parse(f.read())
+
+    def test_does_not_import_pkg_resources(self):
+        # pkg_resources is gone from current setuptools, and Python 3.12+ venvs
+        # ship without setuptools: importing it breaks every `ttperf <op>` run.
+        ast, tree = self._tree()
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split('.')[0])
+        self.assertNotIn('pkg_resources', imported)
+
+    def test_no_duplicate_test_methods(self):
+        # A second definition silently replaces the first one in the class body.
+        ast, tree = self._tree()
+        cls = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.ClassDef) and n.name == 'TestEltwiseOperations')
+        names = [n.name for n in cls.body if isinstance(n, ast.FunctionDef)]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        self.assertEqual(dupes, [])
+
+    def test_operation_configs_have_no_duplicate_keys(self):
+        import json
+
+        def reject_duplicates(pairs):
+            keys = [k for k, _ in pairs]
+            dupes = sorted({k for k in keys if keys.count(k) > 1})
+            if dupes:
+                raise AssertionError(f"duplicate keys in operation_configs.json: {dupes}")
+            return dict(pairs)
+
+        with open(self.CONFIG_FILE) as f:
+            configs = json.load(f, object_pairs_hook=reject_duplicates)
+        self.assertIn('defaults', configs)
+
+    def test_every_configured_operation_has_a_test(self):
+        import json
+        with open(self.CONFIG_FILE) as f:
+            configured = set(json.load(f)['operations'])
+        missing = sorted(configured - set(t.get_operation_test_mapping()))
+        self.assertEqual(missing, [])
+
+    def test_config_helpers_work_without_pkg_resources(self):
+        """Import the bundled file with ttnn/torch stubbed and pkg_resources blocked."""
+        import importlib.util
+        import types
+
+        class _Stub(types.ModuleType):
+            __path__ = []  # look like a package so submodule imports resolve
+
+            def __getattr__(self, name):
+                if name.startswith('__'):
+                    raise AttributeError(name)
+                return MagicMock()
+
+        stubs = {name: _Stub(name) for name in (
+            'pytest', 'torch', 'ttnn', 'tests', 'tests.ttnn',
+            'tests.ttnn.utils_for_testing', 'scipy', 'scipy.special', 'numpy')}
+        stubs['pkg_resources'] = None  # makes `import pkg_resources` raise ImportError
+        env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+        with patch.dict(sys.modules, stubs), patch.dict(os.environ, env, clear=True):
+            spec = importlib.util.spec_from_file_location('_ttperf_bundled_ops', self.TEST_FILE)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            cfg = module.get_operation_config('bitwise_left_shift')
+            self.assertEqual(cfg['dtype'], 'int32')
+            self.assertEqual((cfg['min_val'], cfg['max_val']), (0, 31))
+            self.assertEqual(module.get_operation_config('add')['shape'], [1, 1, 32, 32])
+            self.assertTrue(callable(module.TestEltwiseOperations.test_bitwise_left_shift))
+
+
+# ---------------------------------------------------------------------------
+# main() end to end with a fake profiler — exit codes and the --json report
+# ---------------------------------------------------------------------------
+
+class TestMainWithFakeProfiler(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.json_path = os.path.join(self.tmp.name, 'out', 'report.json')
+
+    def _csv(self, name, durations):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(["DEVICE KERNEL DURATION [ns]", "OUTPUT_0_DATATYPE"])
+            for d in durations:
+                writer.writerow([d, "BFLOAT16"])
+        return path
+
+    def _run(self, argv, outputs, cases=None):
+        """Run main() with profile_one returning each of ``outputs`` in turn."""
+        import json
+        outputs = iter(outputs)
+        patches = [
+            patch.object(sys, 'argv', ['ttperf'] + argv),
+            patch.object(t, 'load_config_file', return_value={}),
+            patch.object(t, 'profile_one', side_effect=lambda *a, **k: next(outputs)),
+            patch('builtins.print'),
+        ]
+        if cases is not None:
+            patches.append(patch.object(t, 'enumerate_test_cases', return_value=cases))
+        code = 0
+        for p in patches:
+            p.start()
+        try:
+            t.main()
+        except SystemExit as e:
+            code = e.code
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        report = None
+        if os.path.exists(self.json_path):
+            with open(self.json_path) as f:
+                report = json.load(f)
+        return code, report
+
+    def test_passing_run_writes_report_and_exits_zero(self):
+        csv_path = self._csv('a.csv', [100.0, 50.5])
+        output = (f"x.py::test_thing PASSED\n==== 1 passed in 1.00s ====\n"
+                  f"OPs csv generated at: {csv_path}\n")
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path], [output])
+        self.assertEqual(code, 0)
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['profile'], 'test_thing')
+        self.assertEqual(len(report['cases']), 1)
+        case = report['cases'][0]
+        self.assertEqual(case['test'], 'test_thing')
+        self.assertEqual(case['status'], 'PASSED')
+        self.assertAlmostEqual(case['device_kernel_duration_ns'], 150.5)
+        self.assertEqual(case['csv_path'], csv_path)
+        self.assertEqual(case['config']['dtype'], 'bfloat16')
+
+    def test_failed_test_exits_one_and_report_says_so(self):
+        csv_path = self._csv('b.csv', [10.0])
+        output = f"==== 1 failed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path], [output])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'FAILED')
+
+    def test_missing_csv_still_writes_report(self):
+        code, report = self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path],
+            ["profiler crashed\n"])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'ERROR (no CSV)')
+        self.assertIsNone(report['cases'][0]['device_kernel_duration_ns'])
+
+    def test_per_case_report_keeps_cases_separate(self):
+        csv_a = self._csv('c1.csv', [100.0])
+        csv_b = self._csv('c2.csv', [300.0])
+        outputs = [
+            f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_a}\n",
+            f"==== 1 failed in 1.00s ====\nOPs csv generated at: {csv_b}\n",
+        ]
+        cases = [{'cmd': 'tests/x.py::test_p[a]', 'label': 'test_p[a]'},
+                 {'cmd': 'tests/x.py::test_p[b]', 'label': 'test_p[b]'}]
+        code, report = self._run(
+            ['tests/x.py::test_p', '--json', self.json_path], outputs, cases=cases)
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual([c['test'] for c in report['cases']], ['test_p[a]', 'test_p[b]'])
+        self.assertEqual([c['status'] for c in report['cases']], ['PASSED', 'FAILED'])
+        self.assertEqual([c['device_kernel_duration_ns'] for c in report['cases']], [100.0, 300.0])
+
+    def test_operation_run_reports_custom_config(self):
+        csv_path = self._csv('d.csv', [42.0])
+        output = (f"test_eltwise_operations.py::TestEltwiseOperations::test_add PASSED\n"
+                  f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n")
+        with patch.dict(os.environ, {}, clear=False):
+            code, report = self._run(
+                ['add', '--shape', '1,1,64,64', '--l1', '--json', self.json_path], [output])
+            for key in [k for k in os.environ if k.startswith('TTPERF_CUSTOM_')]:
+                del os.environ[key]
+        self.assertEqual(code, 0)
+        cfg = report['cases'][0]['config']
+        self.assertEqual(cfg['shape'], [1, 1, 64, 64])
+        self.assertEqual(cfg['memory_config'], 'l1')
+
+    def test_no_report_without_flag(self):
+        csv_path = self._csv('e.csv', [1.0])
+        output = f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        code, report = self._run(['tests/x.py::test_thing', '--no-split'], [output])
+        self.assertEqual(code, 0)
+        self.assertIsNone(report)

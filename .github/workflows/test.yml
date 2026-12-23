@@ -23,6 +23,8 @@ jobs:
     steps:
     - name: Check out code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
 
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -43,7 +45,9 @@ jobs:
 
     - name: Test CLI help
       run: |
-        ttperf --help 2>&1 | grep -q "Usage:" && echo "CLI help works" || echo "CLI help failed"
+        ttperf --help > help.txt
+        grep -q "Usage:" help.txt
+        ttperf --list-ops | grep -q "operations supported"
 
     - name: Build package
       run: |
