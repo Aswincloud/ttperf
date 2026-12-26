@@ -8,6 +8,7 @@ import re
 import ast
 import shlex
 import json
+import math
 import argparse
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -374,6 +375,7 @@ Examples:
   ttperf relu --dtype fp32 --layout rm
   ttperf add --dram
   ttperf relu --l1
+  ttperf add --json new.json --baseline old.json --max-regression 5
 
 Options:
   --version               Show version information
@@ -390,6 +392,9 @@ Options:
   --l1                    Use L1 memory
   --output-dir DIR        Copy generated CSV to this directory after profiling
   --json FILE             Also write the results as JSON to FILE (for CI/scripts)
+  --baseline FILE         Compare durations with an earlier --json report
+  --max-regression PCT    With --baseline: exit 1 if a case is more than PCT
+                          percent slower than the baseline
   --no-split              Profile all parametrized cases in a single run
                           (default: each case is profiled individually)
 
@@ -1053,25 +1058,174 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     print("=" * 60)
 
 
-def write_json_report(path: str, name: str, results: List[dict]) -> None:
-    """Write a machine-readable summary of a run (one entry per profiled case)."""
+def _json_config(config: Optional[dict]) -> dict:
+    """A case's configuration as it appears in the JSON report."""
+    return {k: (list(v) if isinstance(v, tuple) else v) for k, v in (config or {}).items()}
+
+
+def _valid_duration(value) -> bool:
+    """True for a finite, positive number (and not a bool)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
+
+
+def _comparable(value) -> str:
+    """Normalise a config value so equal settings compare equal."""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value)
+    return str(value).strip().strip('()[]').lower()
+
+
+def parse_compare_args(argv: List[str]) -> Tuple[Optional[str], Optional[float], List[str]]:
+    """Pull ``--baseline`` / ``--max-regression`` out of argv.
+
+    Returns ``(baseline_path, max_regression_pct, remaining_argv)``. Kept apart
+    from parse_args so the options that describe *what to run* stay separate
+    from the ones that describe *what to compare the result with*.
+    """
+    parser = argparse.ArgumentParser(prog='ttperf', add_help=False, allow_abbrev=False)
+    parser.add_argument('--baseline', type=str, default=None)
+    parser.add_argument('--max-regression', type=float, default=None)
+    args, remaining = parser.parse_known_args(argv)
+
+    if args.max_regression is not None:
+        if not args.max_regression >= 0 or not math.isfinite(args.max_regression):
+            print(f"❌ Invalid --max-regression: {args.max_regression}. Expected a percentage >= 0, e.g. 5")
+            sys.exit(2)
+        if not args.baseline:
+            print("❌ --max-regression needs --baseline FILE to compare against.")
+            sys.exit(2)
+
+    baseline = os.path.expanduser(args.baseline) if args.baseline else None
+    return baseline, args.max_regression, remaining
+
+
+def load_baseline(path: str) -> Optional[Dict[str, dict]]:
+    """Load a previous ``--json`` report as ``{test label: case}``.
+
+    Returns None when the file does not exist (e.g. the very first run) and
+    raises ValueError when it exists but is not a ttperf report.
+    """
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'r') as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot read it ({e})")
+    cases = data.get('cases') if isinstance(data, dict) else None
+    if not isinstance(cases, list):
+        raise ValueError("it is not a ttperf --json report (no 'cases' list)")
+    baseline: Dict[str, dict] = {}
+    for case in cases:
+        if isinstance(case, dict) and isinstance(case.get('test'), str):
+            baseline[case['test']] = case
+    return baseline
+
+
+def compare_with_baseline(results: List[dict], baseline: Dict[str, dict],
+                          max_regression: Optional[float] = None) -> List[str]:
+    """Annotate each result with its baseline duration and percentage change.
+
+    Adds ``baseline_ns``, ``change_pct`` and ``baseline_note`` to every entry
+    of ``results`` and returns the labels of the cases that got slower by more
+    than ``max_regression`` percent. A case is only compared when both runs
+    have a duration and were measured with the same configuration; otherwise
+    the note says why not, and the case never counts as a regression.
+    """
+    regressions: List[str] = []
+    for r in results:
+        r['baseline_ns'] = None
+        r['change_pct'] = None
+        r['baseline_note'] = None
+        base = baseline.get(r.get('label'))
+        if base is None:
+            r['baseline_note'] = 'not in baseline'
+            continue
+        base_ns = base.get('device_kernel_duration_ns')
+        if not _valid_duration(base_ns):
+            r['baseline_note'] = 'baseline has no duration'
+            continue
+        r['baseline_ns'] = float(base_ns)
+        if not _valid_duration(r.get('duration')):
+            r['baseline_note'] = 'no duration in this run'
+            continue
+        base_config = base.get('config') if isinstance(base.get('config'), dict) else {}
+        config = r.get('config') or {}
+        # Compare the settings both runs recorded. A run with explicit flags
+        # stores the shape as a list and a plain run as "1, 1, 32, 32".
+        if any(_comparable(base_config[k]) != _comparable(config[k])
+               for k in base_config.keys() & config.keys()):
+            r['baseline_note'] = 'configuration changed'
+            continue
+        r['change_pct'] = (r['duration'] - r['baseline_ns']) / r['baseline_ns'] * 100.0
+        if max_regression is not None and r['change_pct'] > max_regression:
+            regressions.append(r['label'])
+    return regressions
+
+
+def print_baseline_comparison(results: List[dict], baseline_path: str,
+                              max_regression: Optional[float], regressions: List[str]) -> None:
+    """Print how each case moved against the baseline report."""
+    print("\n" + "=" * 60)
+    print(f"BASELINE COMPARISON ({baseline_path})")
+    print("=" * 60)
+    for r in results:
+        print(f"{r['label']}")
+        if r.get('change_pct') is None:
+            print(f"    Not compared: {r.get('baseline_note')}")
+            continue
+        flag = ""
+        if r['label'] in regressions:
+            flag = f"  REGRESSION (limit +{max_regression:g}%)"
+        print(f"    Baseline: {r['baseline_ns']:.2f} ns")
+        print(f"    Now:      {r['duration']:.2f} ns")
+        print(f"    Change:   {r['change_pct']:+.2f}%{flag}")
+    print("=" * 60)
+    if max_regression is not None:
+        if regressions:
+            print(f"❌ {len(regressions)} case(s) slower than the baseline by more than {max_regression:g}%.")
+        else:
+            print(f"No case is slower than the baseline by more than {max_regression:g}%.")
+
+
+def write_json_report(path: str, name: str, results: List[dict],
+                      comparison: Optional[dict] = None) -> None:
+    """Write a machine-readable summary of a run (one entry per profiled case).
+
+    ``comparison`` (set when ``--baseline`` was used) adds the baseline figures
+    to each case and a top-level ``baseline`` block; a regression beyond the
+    allowed limit makes ``ok`` false, matching the exit status.
+    """
+    regressions = (comparison or {}).get('regressions') or []
+    cases = []
+    for r in results:
+        case = {
+            'test': r.get('label'),
+            'status': r.get('status', 'unknown'),
+            'device_kernel_duration_ns': r.get('duration'),
+            'csv_path': r.get('csv_path'),
+            'copied_to': r.get('copied'),
+            'config': _json_config(r.get('config')),
+        }
+        if comparison is not None:
+            case['baseline_duration_ns'] = r.get('baseline_ns')
+            case['change_pct'] = r.get('change_pct')
+            case['baseline_note'] = r.get('baseline_note')
+        cases.append(case)
     report = {
         'ttperf_version': __version__,
         'profile': name,
-        'ok': bool(results) and all(r.get('status') == 'PASSED' for r in results),
-        'cases': [
-            {
-                'test': r.get('label'),
-                'status': r.get('status', 'unknown'),
-                'device_kernel_duration_ns': r.get('duration'),
-                'csv_path': r.get('csv_path'),
-                'copied_to': r.get('copied'),
-                'config': {k: (list(v) if isinstance(v, tuple) else v)
-                           for k, v in (r.get('config') or {}).items()},
-            }
-            for r in results
-        ],
+        'ok': (bool(results) and all(r.get('status') == 'PASSED' for r in results)
+               and not regressions),
+        'cases': cases,
     }
+    if comparison is not None:
+        report['baseline'] = {
+            'path': comparison.get('path'),
+            'max_regression_pct': comparison.get('max_regression'),
+            'regressions': list(regressions),
+        }
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     with open(path, 'w') as f:
@@ -1190,7 +1344,24 @@ def main() -> None:
         print_help()
         sys.exit(0)
 
-    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(sys.argv[1:])
+    baseline_path, max_regression, argv = parse_compare_args(sys.argv[1:])
+    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(argv)
+
+    # Read the baseline before profiling: a bad file should fail in a second,
+    # not after the run, and `--baseline X --json X` must see the old X.
+    baseline = None
+    if baseline_path:
+        try:
+            baseline = load_baseline(baseline_path)
+        except ValueError as e:
+            print(f"❌ Cannot use baseline {baseline_path}: {e}")
+            sys.exit(1)
+        if baseline is None:
+            if max_regression is not None:
+                print(f"❌ Baseline file not found: {baseline_path}")
+                print("   --max-regression needs an existing report from an earlier 'ttperf --json' run.")
+                sys.exit(1)
+            print(f"Note: baseline file not found: {baseline_path} (nothing to compare against yet)")
 
     # Operation-name runs map to a single (non-parametrized) test method, so
     # there's nothing to split — profile them directly.
@@ -1203,11 +1374,22 @@ def main() -> None:
         cases = enumerate_test_cases(test_cmd, quiet=quiet)
 
     results: List[dict] = []
+    comparison: Optional[dict] = None
     try:
         if len(cases) <= 1:
             ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir, results)
         else:
             ok = run_per_case(name, cases, debug, quiet, output_dir, results)
+        if baseline is not None:
+            regressions = compare_with_baseline(results, baseline, max_regression)
+            comparison = {
+                'path': baseline_path,
+                'max_regression': max_regression,
+                'regressions': regressions,
+            }
+            print_baseline_comparison(results, baseline_path, max_regression, regressions)
+            if regressions:
+                ok = False
     except SystemExit:
         raise
     except Exception as e:
@@ -1218,7 +1400,7 @@ def main() -> None:
         # Written on failures too, so CI always gets a report to inspect.
         if json_path:
             try:
-                write_json_report(json_path, name, results)
+                write_json_report(json_path, name, results, comparison)
                 if not quiet:
                     print(f"JSON report written to: {json_path}")
             except OSError as e:

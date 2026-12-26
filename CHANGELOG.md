@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `--json FILE` writes a machine-readable report (status, device kernel duration, CSV path and config per case), also when the run fails
+- `--baseline FILE` compares each case's device kernel duration with an earlier `--json` report; `--max-regression PCT` exits with status 1 when a case is more than PCT percent slower, so a CI job can gate on performance
 - `TT_METAL_HOME` is honoured when locating tt-metal (after `PYTHONPATH`, before the current directory)
 
 ### Security
@@ -16,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- The auto-generated profile name for an explicit parametrized case (`file.py::test_x[a/b]`) is now directory-safe (`test_x_a_b`), matching the names used when cases are profiled individually
 - A tt-metal checkout is recognised by its `tools/tracy/profile_this.py` rather than by being named `tt-metal`, so forks, worktrees and renamed clones are found from `PYTHONPATH` or from any subdirectory
 - When the tracy profiler cannot be found, ttperf stops with a clear message instead of running a non-existent command and reporting "CSV path not found"
 - An operation name is no longer mistaken for a test path when a file or directory of the same name exists in the current directory (`ttperf log` next to a `log/` folder); use `./log` for the path

@@ -1130,3 +1130,138 @@ class TestMainWithFakeProfiler(unittest.TestCase):
         code, report = self._run(['tests/x.py::test_thing', '--no-split'], [output])
         self.assertEqual(code, 0)
         self.assertIsNone(report)
+
+    # -- --baseline / --max-regression ------------------------------------
+
+    def _baseline(self, cases):
+        import json
+        path = os.path.join(self.tmp.name, 'baseline.json')
+        with open(path, 'w') as f:
+            json.dump({'ttperf_version': 'x', 'profile': 'p', 'ok': True, 'cases': cases}, f)
+        return path
+
+    def _run_thing(self, duration, extra):
+        csv_path = self._csv('b.csv', [duration])
+        output = f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        return self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path] + extra, [output])
+
+    def test_baseline_change_is_reported_without_failing(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        code, report = self._run_thing(150.0, ['--baseline', base])
+        self.assertEqual(code, 0)
+        self.assertTrue(report['ok'])
+        case = report['cases'][0]
+        self.assertAlmostEqual(case['baseline_duration_ns'], 100.0)
+        self.assertAlmostEqual(case['change_pct'], 50.0)
+        self.assertEqual(report['baseline']['regressions'], [])
+
+    def test_regression_beyond_limit_exits_one(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        code, report = self._run_thing(106.0, ['--baseline', base, '--max-regression', '5'])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'PASSED')
+        self.assertEqual(report['baseline']['regressions'], ['test_thing'])
+        self.assertEqual(report['baseline']['max_regression_pct'], 5.0)
+
+    def test_change_within_limit_and_speedups_pass(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        for duration in (104.0, 20.0):
+            code, report = self._run_thing(duration, ['--baseline', base, '--max-regression', '5'])
+            self.assertEqual(code, 0, duration)
+            self.assertTrue(report['ok'])
+
+    def test_same_file_can_be_baseline_and_report(self):
+        import json
+        os.makedirs(os.path.dirname(self.json_path))
+        with open(self.json_path, 'w') as f:
+            json.dump({'cases': [{'test': 'test_thing', 'device_kernel_duration_ns': 200.0}]}, f)
+        code, report = self._run_thing(100.0, ['--baseline', self.json_path])
+        self.assertEqual(code, 0)
+        self.assertAlmostEqual(report['cases'][0]['change_pct'], -50.0)
+        self.assertAlmostEqual(report['cases'][0]['device_kernel_duration_ns'], 100.0)
+
+    def test_missing_baseline_is_a_note_unless_gating(self):
+        missing = os.path.join(self.tmp.name, 'nope.json')
+        code, report = self._run_thing(100.0, ['--baseline', missing])
+        self.assertEqual(code, 0)
+        self.assertNotIn('baseline', report)
+        self.assertNotIn('change_pct', report['cases'][0])
+        os.remove(self.json_path)
+        code, report = self._run_thing(100.0, ['--baseline', missing, '--max-regression', '5'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(report)  # stopped before profiling anything
+
+    def test_unusable_baseline_stops_before_profiling(self):
+        bad = os.path.join(self.tmp.name, 'bad.json')
+        for content in ('not json', '[1, 2]', '{"cases": 3}'):
+            with open(bad, 'w') as f:
+                f.write(content)
+            code, report = self._run_thing(100.0, ['--baseline', bad])
+            self.assertEqual(code, 1, content)
+            self.assertIsNone(report)
+
+    def test_max_regression_argument_validation(self):
+        base = self._baseline([])
+        for extra in (['--max-regression', '5'],
+                      ['--baseline', base, '--max-regression', '-1'],
+                      ['--baseline', base, '--max-regression', 'nan']):
+            code, report = self._run_thing(100.0, extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIsNone(report)
+
+
+class TestCompareWithBaseline(unittest.TestCase):
+
+    def _result(self, label='t', duration=110.0, config=None):
+        return {'label': label, 'status': 'PASSED', 'duration': duration, 'config': config or {}}
+
+    def test_uncomparable_cases_never_count_as_regressions(self):
+        results = [
+            self._result('new'),
+            self._result('no_base_duration'),
+            self._result('zero_base'),
+            self._result('bool_base'),
+            self._result('no_duration_now', duration=None),
+            self._result('reshaped', duration=999.0, config={'shape': '1, 1, 64, 64'}),
+        ]
+        baseline = {
+            'no_base_duration': {'device_kernel_duration_ns': None},
+            'zero_base': {'device_kernel_duration_ns': 0},
+            'bool_base': {'device_kernel_duration_ns': True},
+            'no_duration_now': {'device_kernel_duration_ns': 100.0},
+            'reshaped': {'device_kernel_duration_ns': 100.0, 'config': {'shape': '1, 1, 32, 32'}},
+        }
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=0), [])
+        notes = {r['label']: r['baseline_note'] for r in results}
+        self.assertEqual(notes['new'], 'not in baseline')
+        self.assertEqual(notes['no_base_duration'], 'baseline has no duration')
+        self.assertEqual(notes['zero_base'], 'baseline has no duration')
+        self.assertEqual(notes['bool_base'], 'baseline has no duration')
+        self.assertEqual(notes['no_duration_now'], 'no duration in this run')
+        self.assertEqual(notes['reshaped'], 'configuration changed')
+        self.assertTrue(all(r['change_pct'] is None for r in results))
+
+    def test_equal_configs_in_different_notations_are_compared(self):
+        # a run with --shape records a tuple; a plain run records the CSV text
+        results = [self._result(config={'shape': (1, 1, 32, 32), 'dtype': 'bfloat16',
+                                        'memory_config': 'dram'})]
+        baseline = {'t': {'device_kernel_duration_ns': 100.0,
+                          'config': {'shape': '1, 1, 32, 32', 'dtype': 'bfloat16'}}}
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['t'])
+        self.assertAlmostEqual(results[0]['change_pct'], 10.0)
+
+    def test_only_cases_over_the_limit_are_listed(self):
+        results = [self._result('a', 104.0), self._result('b', 131.0), self._result('c', 50.0)]
+        baseline = {k: {'device_kernel_duration_ns': 100.0} for k in 'abc'}
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['b'])
+        self.assertEqual(t.compare_with_baseline(results, baseline), [])
+
+    def test_parse_compare_args_leaves_other_arguments_alone(self):
+        baseline, limit, rest = t.parse_compare_args(
+            ['add', '--shape', '1,1,8,8', '--baseline', 'b.json', '--max-regression=7.5', '-q'])
+        self.assertEqual((baseline, limit), ('b.json', 7.5))
+        self.assertEqual(rest, ['add', '--shape', '1,1,8,8', '-q'])
+        # abbreviations of other options (--m for --memory-config) are not swallowed
+        self.assertEqual(t.parse_compare_args(['add', '--m', 'l1']), (None, None, ['add', '--m', 'l1']))
