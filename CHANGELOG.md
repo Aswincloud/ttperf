@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- Profiling a directory (`ttperf tests/ttnn/unit_tests/`) with per-case splitting built invalid test ids (`dir::test_x[1]`), so every case failed with "no CSV", and same-named tests from different files were merged; each case is now addressed by its own file and labelled `file.py::test_x[1]`
+- Per-case profile names are always distinct, also when two tests share a parameter id
 - Interrupting a run (Ctrl-C) or terminating ttperf (`kill`, a CI timeout) now stops the whole profiler process tree — shell, `profile_this.py`, pytest and the capture tool — instead of only the wrapping shell, so no stray process keeps the device busy; on SIGTERM the `--json` report is still written and the exit status is 143
 - The auto-generated profile name for an explicit parametrized case (`file.py::test_x[a/b]`) is now directory-safe (`test_x_a_b`), matching the names used when cases are profiled individually
 - A tt-metal checkout is recognised by its `tools/tracy/profile_this.py` rather than by being named `tt-metal`, so forks, worktrees and renamed clones are found from `PYTHONPATH` or from any subdirectory

@@ -431,6 +431,84 @@ class TestEnumerateTestCases(unittest.TestCase):
             cases = t.enumerate_test_cases("/abs/tests/foo.py")
         self.assertEqual(len(cases), 1)
 
+    def _project(self, tmp):
+        """<tmp>/proj is the pytest rootdir; tests live in proj/sub/tests."""
+        tests_dir = os.path.join(tmp, 'proj', 'sub', 'tests')
+        os.makedirs(os.path.join(tests_dir, 'nested'))
+        for rel in ('test_a.py', 'test_b.py', os.path.join('nested', 'test_c.py')):
+            with open(os.path.join(tests_dir, rel), 'w') as f:
+                f.write("def test_x(): pass\n")
+        # what `pytest --collect-only -q` prints: ids relative to the rootdir
+        stdout = (
+            "sub/tests/nested/test_c.py::test_x\n"
+            "sub/tests/test_a.py::test_x[1]\n"
+            "sub/tests/test_a.py::test_x[2]\n"
+            "sub/tests/test_b.py::test_x[1]\n"
+            "\n4 tests collected in 0.05s\n"
+        )
+        return tests_dir, MagicMock(stdout=stdout)
+
+    def test_directory_target_addresses_each_case_by_its_file(self):
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, fake = self._project(tmp)
+            try:
+                # run from a subdirectory of the rootdir, as in a tt-metal checkout
+                os.chdir(os.path.join(tmp, 'proj', 'sub'))
+                with patch('subprocess.run', return_value=fake):
+                    cases = t.enumerate_test_cases("tests")
+                self.assertEqual([c['cmd'] for c in cases], [
+                    os.path.join("tests", "nested", "test_c.py") + "::test_x",
+                    os.path.join("tests", "test_a.py") + "::test_x[1]",
+                    os.path.join("tests", "test_a.py") + "::test_x[2]",
+                    os.path.join("tests", "test_b.py") + "::test_x[1]",
+                ])
+                for case in cases:
+                    self.assertTrue(os.path.isfile(case['cmd'].split('::')[0]), case)
+                # same-named tests in different files stay distinguishable
+                self.assertEqual([c['label'] for c in cases], [
+                    os.path.join("nested", "test_c.py") + "::test_x",
+                    "test_a.py::test_x[1]", "test_a.py::test_x[2]", "test_b.py::test_x[1]",
+                ])
+            finally:
+                os.chdir(old_cwd)
+
+    def test_absolute_directory_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, fake = self._project(tmp)
+            with patch('subprocess.run', return_value=fake):
+                cases = t.enumerate_test_cases(tests_dir)
+            self.assertEqual(len(cases), 4)
+            self.assertEqual(cases[1]['cmd'], os.path.join(tests_dir, "test_a.py") + "::test_x[1]")
+
+    def test_directory_target_is_not_split_when_files_cannot_be_located(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, _ = self._project(tmp)
+            fake = MagicMock(stdout="somewhere/else/test_z.py::test_x\n")
+            with patch('subprocess.run', return_value=fake):
+                cases = t.enumerate_test_cases(tests_dir)
+            self.assertEqual(cases, [{'cmd': tests_dir, 'label': os.path.basename(tests_dir)}])
+
+
+class TestCaseProfileNames(unittest.TestCase):
+
+    def _names(self, labels):
+        return t.case_profile_names("p", [{'cmd': l, 'label': l} for l in labels])
+
+    def test_parametrization_is_the_suffix(self):
+        self.assertEqual(self._names(["test_x[a-1]", "test_x[b 2]"]), ["p_a_1", "p_b_2"])
+
+    def test_unparametrized_cases_use_the_label(self):
+        self.assertEqual(self._names(["test_x", "test_y"]), ["p_test_x", "p_test_y"])
+
+    def test_shared_parameter_ids_do_not_collide(self):
+        names = self._names(["test_a.py::test_x[1]", "test_b.py::test_x[1]", "test_a.py::test_x[2]"])
+        self.assertEqual(names, ["p_test_a_py_test_x_1", "p_test_b_py_test_x_1", "p_2"])
+
+    def test_names_are_always_distinct(self):
+        names = self._names(["test_x[a b]", "test_x[a-b]", "test_x[a_b]"])
+        self.assertEqual(len(set(names)), 3)
+
 
 # ---------------------------------------------------------------------------
 # print_per_case_summary

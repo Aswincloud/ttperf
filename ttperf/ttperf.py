@@ -950,6 +950,29 @@ def sanitize_for_name(label: str) -> str:
     return (cleaned[:80] or 'case')
 
 
+def _resolve_collected_file(collected: str, target_dir: str) -> Optional[str]:
+    """Map a file from ``pytest --collect-only`` output to a usable path.
+
+    pytest prints node ids relative to its rootdir, which is some parent of the
+    target directory and not necessarily the current directory. Returns the
+    file's path (relative to the cwd when ``target_dir`` is relative), or None
+    when it cannot be found inside ``target_dir``.
+    """
+    target_abs = os.path.abspath(target_dir)
+    if os.path.isabs(collected):
+        candidates = [collected]
+    else:
+        candidates = [os.path.join(base, collected) for base in _ancestors(target_abs)]
+    for candidate in candidates:
+        candidate = os.path.normpath(candidate)
+        if not os.path.isfile(candidate):
+            continue
+        if os.path.commonpath([candidate, target_abs]) != target_abs:
+            continue
+        return candidate if os.path.isabs(target_dir) else os.path.relpath(candidate)
+    return None
+
+
 def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, str]]:
     """Enumerate individual (parametrized) test cases for a test target.
 
@@ -959,6 +982,7 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
     when collection is not possible or only one case exists.
     """
     file_path = test_cmd.split('::', 1)[0]
+    target_is_dir = os.path.isdir(file_path)
 
     def single() -> List[Dict[str, str]]:
         label = test_cmd.split('::', 1)[1] if '::' in test_cmd else os.path.basename(test_cmd)
@@ -992,12 +1016,23 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
             continue
         if line.startswith(('<', 'ERROR', 'E ', 'warning', 'WARNING', 'platform', 'rootdir')):
             continue
-        in_file_id = line.split('::', 1)[1]
-        node_cmd = f"{file_path}::{in_file_id}"
+        collected_file, in_file_id = line.split('::', 1)
+        if target_is_dir:
+            # A directory holds several files: each case must be addressed by
+            # its own file, and the label says which file it came from.
+            node_file = _resolve_collected_file(collected_file, file_path)
+            if node_file is None:
+                logger.debug("Cannot locate collected file %s; not splitting", collected_file)
+                return single()
+            label = f"{os.path.relpath(node_file, file_path)}::{in_file_id}"
+        else:
+            node_file = file_path
+            label = in_file_id
+        node_cmd = f"{node_file}::{in_file_id}"
         if node_cmd in seen:
             continue
         seen.add(node_cmd)
-        cases.append({'cmd': node_cmd, 'label': in_file_id})
+        cases.append({'cmd': node_cmd, 'label': label})
 
     return cases or single()
 
@@ -1347,6 +1382,32 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     return test_info['status'] == 'PASSED'
 
 
+def case_profile_names(name: str, cases: List[Dict[str, str]]) -> List[str]:
+    """Profile name for each case of a per-case run; every name is distinct.
+
+    Normally just the parametrization part is appended, to avoid repeating the
+    method name (already in the base name). When that is not unique — two
+    tests sharing a parameter id, or the same test in two files of a directory
+    — the whole label is used, so one case's profile never lands on another's.
+    """
+    def short(label: str) -> str:
+        start, end = label.find('['), label.rfind(']')
+        return sanitize_for_name(label[start + 1:end] if 0 <= start < end else label)
+
+    suffixes = [short(case['label']) for case in cases]
+    names: List[str] = []
+    used = set()
+    for index, (case, suffix) in enumerate(zip(cases, suffixes), 1):
+        if suffixes.count(suffix) > 1:
+            suffix = sanitize_for_name(case['label'])
+        candidate = f"{name}_{suffix}"
+        if candidate in used:
+            candidate = f"{candidate}_{index}"
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
 def run_per_case(name, cases, debug, quiet, output_dir,
                  results: Optional[List[dict]] = None) -> bool:
     """Profile each test case individually and print a per-case summary.
@@ -1359,12 +1420,9 @@ def run_per_case(name, cases, debug, quiet, output_dir,
 
     if results is None:
         results = []
+    case_names = case_profile_names(name, cases)
     for i, case in enumerate(cases, 1):
-        # Use just the parametrization part as the profile-name suffix to avoid
-        # repeating the method name (which is already in the base name).
-        bracket = re.search(r'\[(.*)\]', case['label'])
-        suffix = sanitize_for_name(bracket.group(1) if bracket else case['label'])
-        case_name = f"{name}_{suffix}"
+        case_name = case_names[i - 1]
         if not quiet:
             print(f"[{i}/{len(cases)}] {case['label']}")
 
