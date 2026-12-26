@@ -170,6 +170,18 @@ class TestGenerateProfileName(unittest.TestCase):
         result = t.generate_profile_name("some_dir")
         self.assertEqual(result, "some_dir")
 
+    def test_explicit_parametrized_case_gets_a_directory_safe_name(self):
+        # the profiler uses the name as a directory: no slashes or brackets
+        self.assertEqual(t.generate_profile_name("f.py::test_foo[1/2 x]"), "test_foo_1_2_x")
+        self.assertEqual(t.generate_profile_name("f.py::TestA::test_foo[a::b]"), "test_foo_a_b")
+        self.assertEqual(t.generate_profile_name("f.py::test_foo[]"), "test_foo_case")
+
+    def test_matches_the_per_case_naming(self):
+        # `ttperf f.py::test_foo[x-1]` and the split run of f.py::test_foo agree
+        explicit = t.generate_profile_name("f.py::test_foo[x-1]")
+        per_case = f"{t.generate_profile_name('f.py::test_foo')}_{t.sanitize_for_name('x-1')}"
+        self.assertEqual(explicit, per_case)
+
 
 # ---------------------------------------------------------------------------
 # load_config_file
@@ -889,6 +901,19 @@ class TestSiteOpsInSync(unittest.TestCase):
         self.assertEqual(site_ops, cli_ops,
                          "public/ops.json is stale — run: python3 web/generate_ops.py")
         self.assertEqual(data['count'], len(cli_ops))
+
+    def test_ops_json_categories_match_cli(self):
+        for op in self._load()['operations']:
+            self.assertEqual(op['category'], t.categorize_operation(op['name']), op['name'])
+
+    def test_categories(self):
+        self.assertEqual(t.categorize_operation('relu'), 'Unary')
+        self.assertEqual(t.categorize_operation('add'), 'Binary')
+        self.assertEqual(t.categorize_operation('add_'), 'Binary')
+        self.assertEqual(t.categorize_operation('add_bw'), 'Backward')
+        self.assertEqual(t.categorize_operation('where'), 'Ternary')
+        self.assertEqual(t.categorize_operation('sum'), 'Reduction')
+        self.assertEqual(t.categorize_operation('polar'), 'Complex')
 
     def test_ops_json_configs_match_cli(self):
         data = self._load()

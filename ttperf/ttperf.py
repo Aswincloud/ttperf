@@ -411,6 +411,34 @@ Environment Variables:
 For more information, visit: https://ttperf.aswincloud.com""")
 
 
+_TERNARY_OPS = frozenset({"where", "mac", "addcdiv", "addcmul", "lerp"})
+_REDUCTION_OPS = frozenset({"max", "min", "mean", "sum", "prod", "var", "std", "cumsum", "cumprod"})
+_COMPLEX_OPS = frozenset({"complex_tensor", "real", "imag", "angle", "conj", "polar", "complex_recip"})
+_BINARY_OPS = frozenset({
+    "add", "subtract", "multiply", "divide", "gt", "lt", "eq", "ne", "ge", "le",
+    "logical_and", "logical_or", "logical_xor", "atan2", "hypot", "logaddexp",
+    "logaddexp2", "maximum", "minimum", "pow", "fmod", "remainder",
+    "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
+    "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
+    "addalpha", "subalpha", "isclose",
+})
+
+
+def categorize_operation(op: str) -> str:
+    """Category shown by ``--list-ops`` (and the website) for an operation."""
+    if op.endswith("_bw"):
+        return "Backward"
+    if op in _TERNARY_OPS:
+        return "Ternary"
+    if op in _REDUCTION_OPS:
+        return "Reduction"
+    if op in _COMPLEX_OPS:
+        return "Complex"
+    if op in _BINARY_OPS or op.endswith("_"):
+        return "Binary"
+    return "Unary"
+
+
 def print_supported_operations(quiet: bool = False) -> None:
     """Print all supported operations."""
     operation_mapping = get_operation_test_mapping()
@@ -429,23 +457,7 @@ def print_supported_operations(quiet: bool = False) -> None:
     }
 
     for op in operations:
-        if op.endswith("_bw"):
-            categories["Backward"].append(op)
-        elif op in ["where", "mac", "addcdiv", "addcmul", "lerp"]:
-            categories["Ternary"].append(op)
-        elif op in ["max", "min", "mean", "sum", "prod", "var", "std", "cumsum", "cumprod"]:
-            categories["Reduction"].append(op)
-        elif op in ["complex_tensor", "real", "imag", "angle", "conj", "polar", "complex_recip"]:
-            categories["Complex"].append(op)
-        elif op in ["add", "subtract", "multiply", "divide", "gt", "lt", "eq", "ne", "ge", "le",
-                    "logical_and", "logical_or", "logical_xor", "atan2", "hypot", "logaddexp",
-                    "logaddexp2", "maximum", "minimum", "pow", "fmod", "remainder",
-                    "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
-                    "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
-                    "addalpha", "subalpha", "isclose"] or op.endswith("_"):
-            categories["Binary"].append(op)
-        else:
-            categories["Unary"].append(op)
+        categories[categorize_operation(op)].append(op)
 
     for category, ops in categories.items():
         if ops:
@@ -462,9 +474,18 @@ def print_supported_operations(quiet: bool = False) -> None:
 
 
 def generate_profile_name(test_cmd: str) -> str:
-    """Generate a profile name from the test command/path."""
+    """Generate a profile name from the test command/path.
+
+    The profiler uses the name as a directory, so an explicit parametrized id
+    (``file.py::test_x[a/b]``) is folded into a safe suffix (``test_x_a_b``),
+    the same way per-case runs name their profiles.
+    """
     if "::" in test_cmd:
-        return test_cmd.split("::")[-1]
+        node, bracket, params = test_cmd.partition("[")
+        base = node.split("::")[-1]
+        if bracket and test_cmd.endswith("]") and base:
+            return f"{base}_{sanitize_for_name(params[:-1])}"
+        return base or "profile"
     if test_cmd.endswith(".py"):
         filename = os.path.splitext(os.path.basename(test_cmd))[0]
         return filename
