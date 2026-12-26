@@ -404,6 +404,9 @@ Config File:
 
 Environment Variables:
   PYTHONPATH             Path to tt-metal installation (optional)
+  TT_METAL_HOME          Path to tt-metal installation (optional)
+
+  Without either, ttperf looks for tt-metal in the current directory and its parents.
 
 For more information, visit: https://ttperf.aswincloud.com""")
 
@@ -520,15 +523,26 @@ def parse_args(argv: List[str]) -> Tuple:
         sys.exit(2)
 
     for arg in remaining:
-        if arg.endswith(".py") or "::" in arg or os.path.exists(arg):
+        # A bare word that names an operation is the operation, even when a
+        # file or directory of the same name (log, max, var, ...) happens to
+        # exist in the current directory. Anything written as a path
+        # (./log, tests/log, log.py) is still treated as a test path.
+        is_bare_word = "/" not in arg and os.sep not in arg
+        if arg.endswith(".py") or "::" in arg:
             test_cmd = arg
-        elif arg.lower() == "pytest":
+        elif arg.lower() == "pytest" and not os.path.exists(arg):
             continue
-        elif is_operation_name(arg):
-            operation_name = arg
+        elif is_bare_word and is_operation_name(arg):
+            if os.path.exists(arg) and not args.quiet:
+                print(f"Note: '{arg}' is also a path in this directory; profiling the "
+                      f"operation. Use ./{arg} to profile the path instead.")
+            # Operation names are lower-case; accept any casing on the CLI.
+            operation_name = arg.lower()
             test_method = get_test_method_for_operation(operation_name)
             test_file_path = get_test_file_path()
             test_cmd = f"{test_file_path}::TestEltwiseOperations::{test_method}"
+        elif os.path.exists(arg):
+            test_cmd = arg
         else:
             name = arg
 
@@ -591,28 +605,73 @@ def parse_args(argv: List[str]) -> Tuple:
     return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split, json_path
 
 
-def find_tt_metal_path() -> str:
-    """Find tt-metal directory path in order of preference."""
-    pythonpath = os.environ.get('PYTHONPATH', '')
-    if pythonpath:
-        for path in pythonpath.split(os.pathsep):
-            if 'tt-metal' in path:
-                if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
-                    if os.path.exists(path) and os.path.isdir(path):
-                        return path
-                parent = os.path.dirname(path)
-                if os.path.basename(parent) == 'tt-metal' and os.path.isdir(parent):
-                    return parent
+TRACY_TOOL_RELPATH = os.path.join("tools", "tracy", "profile_this.py")
 
-    cwd = os.getcwd()
-    current = cwd
+
+def _has_tracy_tool(path: str) -> bool:
+    """True when ``path`` looks like a tt-metal checkout (it has the profiler)."""
+    return bool(path) and os.path.isfile(os.path.join(path, TRACY_TOOL_RELPATH))
+
+
+def _ancestors(path: str) -> List[str]:
+    """``path`` followed by each of its parent directories, up to the root."""
+    chain = []
+    current = os.path.abspath(path)
     while True:
-        if os.path.basename(current) == 'tt-metal':
-            return current
+        chain.append(current)
         parent = os.path.dirname(current)
         if parent == current:  # reached the filesystem root
-            break
+            return chain
         current = parent
+
+
+def find_tt_metal_path() -> str:
+    """Find the tt-metal checkout, in order of preference.
+
+    A directory is recognised by what it contains (the tracy profiler script),
+    so a checkout does not have to be called ``tt-metal``. Search order:
+
+    1. ``PYTHONPATH`` entries (and their parent directory)
+    2. ``TT_METAL_HOME``, the variable tt-metal's own setup uses
+    3. the current directory and its parents
+
+    When nothing contains the profiler, the older name-based guess is used so
+    the caller can still report where it looked.
+    """
+    pythonpath_entries = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]
+
+    for path in pythonpath_entries:
+        for candidate in (path, os.path.dirname(path.rstrip(os.sep))):
+            if _has_tracy_tool(candidate):
+                return candidate.rstrip(os.sep) or candidate
+
+    tt_metal_home = os.environ.get('TT_METAL_HOME', '').strip()
+    if tt_metal_home:
+        tt_metal_home = os.path.expanduser(tt_metal_home)
+        if _has_tracy_tool(tt_metal_home):
+            return tt_metal_home.rstrip(os.sep) or tt_metal_home
+
+    cwd = os.getcwd()
+    for candidate in _ancestors(cwd):
+        if _has_tracy_tool(candidate):
+            return candidate
+
+    # Fallback: nothing has the profiler. Guess by directory name.
+    for path in pythonpath_entries:
+        if 'tt-metal' in path:
+            if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
+                if os.path.exists(path) and os.path.isdir(path):
+                    return path
+            parent = os.path.dirname(path)
+            if os.path.basename(parent) == 'tt-metal' and os.path.isdir(parent):
+                return parent
+
+    if tt_metal_home and os.path.isdir(tt_metal_home):
+        return tt_metal_home
+
+    for candidate in _ancestors(cwd):
+        if os.path.basename(candidate) == 'tt-metal':
+            return candidate
 
     return cwd
 
@@ -628,22 +687,29 @@ def build_profile_command(name: str, test_cmd: str) -> str:
     name_arg = f"-n {shlex.quote(name)} " if name else ""
     tt_metal_path = find_tt_metal_path()
 
-    tracy_tool = os.path.join(tt_metal_path, "tools", "tracy", "profile_this.py")
+    tracy_tool = os.path.join(tt_metal_path, TRACY_TOOL_RELPATH)
     if not os.path.exists(tracy_tool):
-        print(f"Warning: Tracy tool not found at {tracy_tool}")
+        # Nothing can be profiled without it: stop here instead of running a
+        # command that cannot exist and reporting a confusing "CSV not found".
+        print(f"❌ Tracy tool not found at {tracy_tool}")
         print(f"   Detected tt-metal path: {tt_metal_path}")
-        print(f"   Please ensure:")
-        print(f"   1. tt-metal is installed correctly, and")
-        print(f"   2. Either:")
-        print(f"      - Add tt-metal to PYTHONPATH: export PYTHONPATH=/path/to/tt-metal")
-        print(f"      - Run from within tt-metal directory: cd /path/to/tt-metal")
+        print(f"   Point ttperf at your tt-metal checkout with one of:")
+        print(f"      - export PYTHONPATH=/path/to/tt-metal")
+        print(f"      - export TT_METAL_HOME=/path/to/tt-metal")
+        print(f"      - cd /path/to/tt-metal   (any subdirectory works)")
+        sys.exit(1)
 
     inner_cmd = f"pytest {shlex.quote(test_cmd)}"
     return f"{shlex.quote(tracy_tool)} {name_arg}-c {shlex.quote(inner_cmd)}"
 
 
 def extract_config_from_csv(csv_path: str) -> dict:
-    """Extract test configuration from the CSV file."""
+    """Extract test configuration from the first row of the CSV file.
+
+    Only values the CSV actually contains are returned: a missing or empty
+    column is left out rather than replaced by a default, so the summary and
+    the JSON report never show a configuration that was not measured.
+    """
     config: dict = {}
     try:
         import pandas as pd
@@ -651,31 +717,44 @@ def extract_config_from_csv(csv_path: str) -> dict:
         if len(df) > 0:
             row = df.iloc[0]
 
-            def parse_dim(dim_str: str) -> str:
-                if isinstance(dim_str, str) and '[' in dim_str:
-                    return dim_str.split('[')[0]
-                return str(dim_str)
+            def cell(*columns: str) -> Optional[str]:
+                """First non-empty value among ``columns``, as text."""
+                for column in columns:
+                    if column not in row.index:
+                        continue
+                    value = row[column]
+                    if pd.isna(value):
+                        continue
+                    text = str(value).strip()
+                    if text:
+                        return text
+                return None
 
-            w = parse_dim(row.get('INPUT_0_W_PAD[LOGICAL]', '1'))
-            z = parse_dim(row.get('INPUT_0_Z_PAD[LOGICAL]', '1'))
-            y = parse_dim(row.get('INPUT_0_Y_PAD[LOGICAL]', '32'))
-            x = parse_dim(row.get('INPUT_0_X_PAD[LOGICAL]', '32'))
-            config['shape'] = f"{w}, {z}, {y}, {x}"
+            dims = []
+            for axis in ('W', 'Z', 'Y', 'X'):
+                dim = cell(f'INPUT_0_{axis}_PAD[LOGICAL]')
+                if dim is None:
+                    continue
+                # Cells look like "32[32]" (padded[logical]); keep the first.
+                dim = dim.split('[')[0].strip()
+                if dim.endswith('.0'):  # a numeric column read as float
+                    dim = dim[:-2]
+                if dim:
+                    dims.append(dim)
+            if dims:
+                config['shape'] = ", ".join(dims)
 
-            output_dtype = row.get('OUTPUT_0_DATATYPE', row.get('INPUT_0_DATATYPE', 'BFLOAT16'))
-            config['dtype'] = output_dtype.lower() if isinstance(output_dtype, str) else 'bfloat16'
+            dtype = cell('OUTPUT_0_DATATYPE', 'INPUT_0_DATATYPE')
+            if dtype:
+                config['dtype'] = dtype.lower()
 
-            output_layout = row.get('OUTPUT_0_LAYOUT', row.get('INPUT_0_LAYOUT', 'TILE'))
-            config['layout'] = output_layout.lower() if isinstance(output_layout, str) else 'tile'
+            layout = cell('OUTPUT_0_LAYOUT', 'INPUT_0_LAYOUT')
+            if layout:
+                config['layout'] = layout.lower()
 
-            output_memory = row.get('OUTPUT_0_MEMORY', row.get('INPUT_0_MEMORY', 'DEV_1_DRAM_INTERLEAVED'))
-            if isinstance(output_memory, str):
-                if 'L1' in output_memory.upper():
-                    config['memory_config'] = 'l1'
-                else:
-                    config['memory_config'] = 'dram'
-            else:
-                config['memory_config'] = 'dram'
+            memory = cell('OUTPUT_0_MEMORY', 'INPUT_0_MEMORY')
+            if memory:
+                config['memory_config'] = 'l1' if 'L1' in memory.upper() else 'dram'
 
     except Exception as e:
         logger.warning("Could not extract config from CSV: %s", e)
@@ -817,7 +896,12 @@ def print_test_summary(
                 config_str.append(f"{key}={test_info['config'][key]}")
         print(f"Configuration: {', '.join(config_str)}")
     else:
-        expected_config = get_expected_config_for_operation(test_info['test_name'])
+        # Only a bundled operation has a known default configuration; for any
+        # other test there is nothing to expect.
+        expected_config = (
+            get_expected_config_for_operation(test_info['test_name'])
+            if is_operation_name(test_info['test_name']) else None
+        )
         if expected_config:
             config_str = []
             for key in ('shape', 'dtype', 'layout', 'memory_config'):

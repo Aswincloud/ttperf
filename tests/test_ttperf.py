@@ -679,6 +679,193 @@ class TestFindTtMetalPath(unittest.TestCase):
                 os.chdir(old_cwd)
 
 
+    def _checkout(self, parent, name):
+        """Create a directory that contains the tracy profiler script."""
+        root = os.path.join(parent, name)
+        os.makedirs(os.path.join(root, 'tools', 'tracy'))
+        with open(os.path.join(root, 'tools', 'tracy', 'profile_this.py'), 'w') as f:
+            f.write("#!/usr/bin/env python3\n")
+        return root
+
+    def _find(self, env, cwd):
+        old_cwd = os.getcwd()
+        clean = {'PYTHONPATH': '', 'TT_METAL_HOME': ''}
+        clean.update(env)
+        try:
+            os.chdir(cwd)
+            with patch.dict(os.environ, clean):
+                return os.path.realpath(t.find_tt_metal_path())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_checkout_with_another_name_is_found_from_a_subdirectory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'metal-fork')
+            nested = os.path.join(root, 'tests', 'ttnn')
+            os.makedirs(nested)
+            self.assertEqual(self._find({}, nested), os.path.realpath(root))
+
+    def test_tt_metal_home_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'checkout')
+            self.assertEqual(self._find({'TT_METAL_HOME': root + os.sep}, tmp),
+                             os.path.realpath(root))
+
+    def test_pythonpath_entry_with_another_name_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'checkout')
+            env = {'PYTHONPATH': os.pathsep.join(['/somewhere/else', root])}
+            self.assertEqual(self._find(env, tmp), os.path.realpath(root))
+
+    def test_pythonpath_wins_over_tt_metal_home_and_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._checkout(tmp, 'first')
+            second = self._checkout(tmp, 'second')
+            third = self._checkout(tmp, 'third')
+            env = {'PYTHONPATH': first, 'TT_METAL_HOME': second}
+            self.assertEqual(self._find(env, third), os.path.realpath(first))
+            self.assertEqual(self._find({'TT_METAL_HOME': second}, third),
+                             os.path.realpath(second))
+
+    def test_tt_metal_home_without_profiler_does_not_hide_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'tt-metal')
+            self.assertEqual(self._find({'TT_METAL_HOME': tmp}, root), os.path.realpath(root))
+
+
+class TestMissingTracyTool(unittest.TestCase):
+
+    def test_exits_with_guidance_instead_of_running_a_missing_tool(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(t, 'find_tt_metal_path', return_value=tmp), \
+             patch('builtins.print') as mock_print:
+            with self.assertRaises(SystemExit) as ctx:
+                t.build_profile_command("p", "tests/foo.py")
+        self.assertEqual(ctx.exception.code, 1)
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        self.assertIn("Tracy tool not found", printed)
+        self.assertIn("TT_METAL_HOME", printed)
+
+    def test_profiler_is_never_started_when_the_tool_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(t, 'find_tt_metal_path', return_value=tmp), \
+             patch('builtins.print'), \
+             patch.object(t.subprocess, 'Popen') as popen:
+            with self.assertRaises(SystemExit):
+                t.profile_one("p", "tests/foo.py", debug=False)
+        popen.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Operation names vs. paths that happen to share the name
+# ---------------------------------------------------------------------------
+
+class TestOperationNameResolution(unittest.TestCase):
+
+    def _parse_in(self, cwd, argv):
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with patch.object(t, 'load_config_file', return_value={}), \
+                 patch('builtins.print') as mock_print:
+                result = t.parse_args(argv)
+        finally:
+            os.chdir(old_cwd)
+            for key in list(os.environ):
+                if key.startswith('TTPERF_CUSTOM_'):
+                    del os.environ[key]
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        return result, printed
+
+    def test_operation_wins_over_same_named_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'log'))
+            (name, test_cmd, *_), printed = self._parse_in(tmp, ['log'])
+        self.assertTrue(test_cmd.endswith('::TestEltwiseOperations::test_log'))
+        self.assertEqual(name, 'test_log')
+        self.assertIn("./log", printed)
+
+    def test_explicit_path_is_still_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'log'))
+            (_, test_cmd, *_), _ = self._parse_in(tmp, ['./log'])
+        self.assertEqual(test_cmd, './log')
+
+    def test_existing_non_operation_directory_is_a_test_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'my_tests'))
+            (_, test_cmd, *_), _ = self._parse_in(tmp, ['my_tests'])
+        self.assertEqual(test_cmd, 'my_tests')
+
+    def test_operation_name_is_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (_, test_cmd, _, custom, *_), _ = self._parse_in(
+                tmp, ['BITWISE_AND', '--shape', '1,1,4,4'])
+        self.assertTrue(test_cmd.endswith('::test_bitwise_and'))
+        # bitwise operations only run on integers, whatever the casing
+        self.assertEqual(custom['dtype'], 'int32')
+
+
+# ---------------------------------------------------------------------------
+# Reported configuration — only what the CSV really contains
+# ---------------------------------------------------------------------------
+
+class TestExtractConfigFromCsv(unittest.TestCase):
+
+    def _config(self, header, row):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'ops.csv')
+            with open(path, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerow(row)
+            return t.extract_config_from_csv(path)
+
+    def test_full_row(self):
+        config = self._config(
+            ["DEVICE KERNEL DURATION [ns]", "INPUT_0_W_PAD[LOGICAL]", "INPUT_0_Z_PAD[LOGICAL]",
+             "INPUT_0_Y_PAD[LOGICAL]", "INPUT_0_X_PAD[LOGICAL]", "OUTPUT_0_DATATYPE",
+             "OUTPUT_0_LAYOUT", "OUTPUT_0_MEMORY"],
+            [100, "1[1]", "1[1]", "64[64]", "32[32]", "FLOAT32", "ROW_MAJOR", "DEV_1_L1_INTERLEAVED"],
+        )
+        self.assertEqual(config, {
+            'shape': '1, 1, 64, 32', 'dtype': 'float32',
+            'layout': 'row_major', 'memory_config': 'l1',
+        })
+
+    def test_missing_columns_are_not_invented(self):
+        config = self._config(["DEVICE KERNEL DURATION [ns]"], [100])
+        self.assertEqual(config, {})
+
+    def test_empty_cells_are_not_reported(self):
+        config = self._config(
+            ["DEVICE KERNEL DURATION [ns]", "INPUT_0_W_PAD[LOGICAL]", "OUTPUT_0_DATATYPE",
+             "INPUT_0_DATATYPE", "OUTPUT_0_MEMORY"],
+            [100, "", "", "INT32", ""],
+        )
+        self.assertEqual(config, {'dtype': 'int32'})
+
+    def test_plain_numeric_dimensions(self):
+        config = self._config(
+            ["INPUT_0_W_PAD[LOGICAL]", "INPUT_0_Z_PAD[LOGICAL]",
+             "INPUT_0_Y_PAD[LOGICAL]", "INPUT_0_X_PAD[LOGICAL]"],
+            [1, 1, 32, 32],
+        )
+        self.assertEqual(config, {'shape': '1, 1, 32, 32'})
+
+    def test_no_expected_config_for_tests_that_are_not_operations(self):
+        info = {'test_name': 'my_model_forward', 'status': 'PASSED', 'config': {}}
+        with patch('builtins.print') as mock_print:
+            t.print_test_summary(info, '/tmp/x.csv', 1.0)
+            other = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        info['test_name'] = 'add'
+        with patch('builtins.print') as mock_print:
+            t.print_test_summary(info, '/tmp/x.csv', 1.0)
+            op = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        self.assertIn("Configuration: Not detected", other)
+        self.assertIn("(expected)", op)
+
+
 # ---------------------------------------------------------------------------
 # Website data — public/ops.json must match what the CLI exposes
 # ---------------------------------------------------------------------------
