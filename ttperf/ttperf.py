@@ -7,6 +7,8 @@ import shutil
 import re
 import ast
 import shlex
+import signal
+import time
 import json
 import math
 import argparse
@@ -1000,6 +1002,57 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
     return cases or single()
 
 
+def stop_profiler(process: "subprocess.Popen", grace: float = 10.0) -> None:
+    """Stop a running profiler and every process it started.
+
+    Sends Ctrl-C (SIGINT) to the profiler's process group first, so tracy and
+    pytest can shut the device down cleanly, then SIGTERM, then SIGKILL, each
+    after ``grace`` seconds. A second Ctrl-C while waiting skips to SIGKILL.
+    """
+    if os.name != 'posix':
+        process.terminate()
+        return
+
+    pgid = process.pid  # start_new_session made the shell the group leader
+
+    def send(sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def group_alive() -> bool:
+        process.poll()  # reap the shell so it does not linger as a zombie
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            send(sig)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if not group_alive():
+                    return
+                time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    send(signal.SIGKILL)
+    try:
+        process.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _exit_on_sigterm(signum, frame) -> None:
+    """SIGTERM handler: unwind like sys.exit so cleanup and the report run."""
+    sys.exit(128 + signum)
+
+
 def profile_one(name: str, test_cmd: str, debug: bool) -> str:
     """Run the tracy profiler once for a single test target; return its output."""
     profile_cmd = build_profile_command(name, test_cmd)
@@ -1015,6 +1068,10 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
         stderr=subprocess.STDOUT,
         universal_newlines=True,
         bufsize=1,
+        # Own session (and so own process group): the shell, profile_this.py,
+        # pytest and the capture tool can then be stopped together instead of
+        # leaving strays that keep the device busy.
+        start_new_session=(os.name == 'posix'),
     )
 
     output_lines: List[str] = []
@@ -1024,9 +1081,13 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
                 print(line, end="")
             output_lines.append(line)
     except KeyboardInterrupt:
-        process.terminate()
+        stop_profiler(process)
         print("❌ Aborted.")
         sys.exit(130)
+    except SystemExit:
+        # ttperf itself was asked to terminate (see _exit_on_sigterm).
+        stop_profiler(process)
+        raise
 
     process.wait()
     return "".join(output_lines)
@@ -1373,6 +1434,15 @@ def main() -> None:
             print("Collecting test cases...")
         cases = enumerate_test_cases(test_cmd, quiet=quiet)
 
+    # A plain SIGTERM (CI timeout, `kill`) would end ttperf on the spot and
+    # leave the profiler running. Turn it into a normal exit instead, so the
+    # profiler is stopped and the JSON report is still written.
+    previous_sigterm = None
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        pass  # not the main thread, or no SIGTERM on this platform
+
     results: List[dict] = []
     comparison: Optional[dict] = None
     try:
@@ -1405,6 +1475,11 @@ def main() -> None:
                     print(f"JSON report written to: {json_path}")
             except OSError as e:
                 print(f"❌ Could not write JSON report to {json_path}: {e}")
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
 
     if not ok:
         sys.exit(1)

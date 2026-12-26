@@ -142,7 +142,9 @@ Options:
 
 Exit codes: `0` when the profiled test passed (and for `--help`, `--version`,
 `--list-ops`), `1` when a test failed, no results could be read, or a case
-exceeded `--max-regression`, `2` for an unknown or invalid option.
+exceeded `--max-regression`, `2` for an unknown or invalid option, `130` after
+Ctrl-C and `143` after SIGTERM. In both of those cases ttperf first stops the
+profiler and everything it started, so nothing is left holding the device.
 
 ### JSON report
 

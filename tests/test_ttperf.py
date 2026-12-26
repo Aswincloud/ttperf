@@ -1265,3 +1265,107 @@ class TestCompareWithBaseline(unittest.TestCase):
         self.assertEqual(rest, ['add', '--shape', '1,1,8,8', '-q'])
         # abbreviations of other options (--m for --memory-config) are not swallowed
         self.assertEqual(t.parse_compare_args(['add', '--m', 'l1']), (None, None, ['add', '--m', 'l1']))
+
+
+# ---------------------------------------------------------------------------
+# Interrupting a run — the profiler's whole process tree must go away
+# ---------------------------------------------------------------------------
+
+@unittest.skipUnless(os.name == 'posix', "process groups are POSIX-only")
+class TestStopProfiler(unittest.TestCase):
+
+    def _group_alive(self, pgid):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def _spawn(self, script):
+        import subprocess
+        import time
+        process = subprocess.Popen(script, shell=True, start_new_session=True)
+        self.addCleanup(lambda: self._group_alive(process.pid) and os.killpg(process.pid, 9))
+        time.sleep(0.3)
+        self.assertTrue(self._group_alive(process.pid))
+        return process
+
+    def test_stops_the_shell_and_its_children(self):
+        process = self._spawn("sleep 60 & sleep 60")
+        t.stop_profiler(process, grace=2.0)
+        self.assertFalse(self._group_alive(process.pid))
+        self.assertIsNotNone(process.poll())
+
+    def test_kills_processes_that_ignore_polite_signals(self):
+        process = self._spawn("trap '' INT TERM; sleep 60 & sleep 60")
+        t.stop_profiler(process, grace=0.3)
+        self.assertFalse(self._group_alive(process.pid))
+
+    def test_already_finished_process_is_fine(self):
+        import subprocess
+        process = subprocess.Popen("true", shell=True, start_new_session=True)
+        process.wait()
+        t.stop_profiler(process, grace=0.3)  # must not raise
+
+    def test_sigterm_stops_the_profiler_and_still_writes_the_report(self):
+        """End to end: `kill <ttperf>` leaves no stray profiler behind."""
+        import json
+        import signal
+        import subprocess
+        import time
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            tool_dir = os.path.join(tmp, 'checkout', 'tools', 'tracy')
+            os.makedirs(tool_dir)
+            pid_file = os.path.join(tmp, 'pids')
+            tool = os.path.join(tool_dir, 'profile_this.py')
+            with open(tool, 'w') as f:
+                f.write(f"#!{sys.executable}\n"
+                        "import os, subprocess\n"
+                        "child = subprocess.Popen(['sleep', '60'])\n"
+                        f"with open({pid_file + '.tmp'!r}, 'w') as f:\n"
+                        "    f.write(f'{os.getpid()} {child.pid}')\n"
+                        f"os.rename({pid_file + '.tmp'!r}, {pid_file!r})\n"
+                        "child.wait()\n")
+            os.chmod(tool, 0o755)
+            report = os.path.join(tmp, 'report.json')
+            env = dict(os.environ, PYTHONPATH=repo, TT_METAL_HOME=os.path.join(tmp, 'checkout'),
+                       HOME=tmp)
+            proc = subprocess.Popen(
+                [sys.executable, '-m', 'ttperf.ttperf', '--quiet', '--no-split',
+                 'tests/x.py::test_thing', '--json', report],
+                cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                deadline = time.monotonic() + 20
+                while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(pid_file), "fake profiler never started")
+                with open(pid_file) as f:
+                    pids = [int(p) for p in f.read().split()]
+                proc.send_signal(signal.SIGTERM)
+                out, _ = proc.communicate(timeout=40)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM, out)
+
+            def running(pid):
+                try:
+                    with open(f'/proc/{pid}/stat') as f:
+                        return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+                except OSError:
+                    pass
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return False
+                return not os.path.isdir('/proc')
+
+            deadline = time.monotonic() + 5
+            while any(running(p) for p in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse([p for p in pids if running(p)], "profiler processes left behind")
+            with open(report) as f:
+                data = json.load(f)
+            self.assertFalse(data['ok'])
+            self.assertEqual(len(data['cases']), 1)
