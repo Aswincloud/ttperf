@@ -50,21 +50,34 @@ pip install -e .
 
 ### Configuration
 
-ttperf automatically searches for your TT-Metal installation using a simple two-step process:
+ttperf automatically searches for your TT-Metal installation:
 
 ```bash
 # Option 1: Set PYTHONPATH to your tt-metal location
 export PYTHONPATH=/path/to/your/tt-metal
 ttperf add
 
-# Option 2: Run from within tt-metal directory (or any subdirectory)
+# Option 2: Set TT_METAL_HOME (the variable tt-metal's own setup uses)
+export TT_METAL_HOME=/path/to/your/tt-metal
+ttperf add
+
+# Option 3: Run from within tt-metal directory (or any subdirectory)
 cd /path/to/your/tt-metal
 ttperf relu
 ```
 
 **tt-metal Path Search Order:**
 1. `PYTHONPATH` environment variable (if specified)
-2. Current working directory (walks up directory tree to find tt-metal root)
+2. `TT_METAL_HOME` environment variable (if specified)
+3. Current working directory (walks up directory tree to find tt-metal root)
+
+The checkout is recognised by its `tools/tracy/profile_this.py`, so the
+directory does not have to be called `tt-metal`. If the profiler cannot be
+found, ttperf says where it looked and exits with status `1`.
+
+An operation name always means the operation: `ttperf log` profiles `log` even
+if the current directory contains a `log/` folder. Write `./log` to profile the
+path instead.
 
 ### Basic Usage
 

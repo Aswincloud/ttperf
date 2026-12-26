@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `--json FILE` writes a machine-readable report (status, device kernel duration, CSV path and config per case), also when the run fails
+- `TT_METAL_HOME` is honoured when locating tt-metal (after `PYTHONPATH`, before the current directory)
 
 ### Security
 - Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- A tt-metal checkout is recognised by its `tools/tracy/profile_this.py` rather than by being named `tt-metal`, so forks, worktrees and renamed clones are found from `PYTHONPATH` or from any subdirectory
+- When the tracy profiler cannot be found, ttperf stops with a clear message instead of running a non-existent command and reporting "CSV path not found"
+- An operation name is no longer mistaken for a test path when a file or directory of the same name exists in the current directory (`ttperf log` next to a `log/` folder); use `./log` for the path
+- Operation names are case-insensitive throughout (`ttperf BITWISE_AND --shape ...` now gets the `int32` dtype like `bitwise_and`)
+- The summary and the JSON report only show configuration values the profiler CSV actually contains; missing columns are no longer filled in with `1, 1, 32, 32` / `bfloat16` / `tile` / `dram`, and the "(expected)" configuration is only shown for bundled operations
 - `ttperf <operation>` no longer fails with `ModuleNotFoundError: pkg_resources` in environments with a current setuptools (or none at all, as in Python 3.12+ virtualenvs)
 - `bitwise_left_shift` / `bitwise_right_shift` were each defined twice in the bundled test file; the shadowing copies are removed so these operations use the common helper path and honour `--shape`, `--layout` and `--memory-config`
 - `--help`, `--version` and `--list-ops` no longer import pandas, so they return immediately
