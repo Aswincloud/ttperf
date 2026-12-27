@@ -1077,10 +1077,11 @@ def stop_profiler(process: "subprocess.Popen", grace: float = 10.0) -> None:
     except KeyboardInterrupt:
         pass
     send(signal.SIGKILL)
-    try:
-        process.wait(timeout=2)
-    except Exception:
-        pass
+    # Wait for the whole group, not just the shell: its children disappear a
+    # moment later, once they have exited and been reaped.
+    deadline = time.monotonic() + 2
+    while group_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
 
 def _exit_on_sigterm(signum, frame) -> None:
