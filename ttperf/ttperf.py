@@ -7,7 +7,10 @@ import shutil
 import re
 import ast
 import shlex
+import signal
+import time
 import json
+import math
 import argparse
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -374,6 +377,7 @@ Examples:
   ttperf relu --dtype fp32 --layout rm
   ttperf add --dram
   ttperf relu --l1
+  ttperf add --json new.json --baseline old.json --max-regression 5
 
 Options:
   --version               Show version information
@@ -390,6 +394,9 @@ Options:
   --l1                    Use L1 memory
   --output-dir DIR        Copy generated CSV to this directory after profiling
   --json FILE             Also write the results as JSON to FILE (for CI/scripts)
+  --baseline FILE         Compare durations with an earlier --json report
+  --max-regression PCT    With --baseline: exit 1 if a case is more than PCT
+                          percent slower than the baseline
   --no-split              Profile all parametrized cases in a single run
                           (default: each case is profiled individually)
 
@@ -404,8 +411,39 @@ Config File:
 
 Environment Variables:
   PYTHONPATH             Path to tt-metal installation (optional)
+  TT_METAL_HOME          Path to tt-metal installation (optional)
+
+  Without either, ttperf looks for tt-metal in the current directory and its parents.
 
 For more information, visit: https://ttperf.aswincloud.com""")
+
+
+_TERNARY_OPS = frozenset({"where", "mac", "addcdiv", "addcmul", "lerp"})
+_REDUCTION_OPS = frozenset({"max", "min", "mean", "sum", "prod", "var", "std", "cumsum", "cumprod"})
+_COMPLEX_OPS = frozenset({"complex_tensor", "real", "imag", "angle", "conj", "polar", "complex_recip"})
+_BINARY_OPS = frozenset({
+    "add", "subtract", "multiply", "divide", "gt", "lt", "eq", "ne", "ge", "le",
+    "logical_and", "logical_or", "logical_xor", "atan2", "hypot", "logaddexp",
+    "logaddexp2", "maximum", "minimum", "pow", "fmod", "remainder",
+    "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
+    "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
+    "addalpha", "subalpha", "isclose",
+})
+
+
+def categorize_operation(op: str) -> str:
+    """Category shown by ``--list-ops`` (and the website) for an operation."""
+    if op.endswith("_bw"):
+        return "Backward"
+    if op in _TERNARY_OPS:
+        return "Ternary"
+    if op in _REDUCTION_OPS:
+        return "Reduction"
+    if op in _COMPLEX_OPS:
+        return "Complex"
+    if op in _BINARY_OPS or op.endswith("_"):
+        return "Binary"
+    return "Unary"
 
 
 def print_supported_operations(quiet: bool = False) -> None:
@@ -426,23 +464,7 @@ def print_supported_operations(quiet: bool = False) -> None:
     }
 
     for op in operations:
-        if op.endswith("_bw"):
-            categories["Backward"].append(op)
-        elif op in ["where", "mac", "addcdiv", "addcmul", "lerp"]:
-            categories["Ternary"].append(op)
-        elif op in ["max", "min", "mean", "sum", "prod", "var", "std", "cumsum", "cumprod"]:
-            categories["Reduction"].append(op)
-        elif op in ["complex_tensor", "real", "imag", "angle", "conj", "polar", "complex_recip"]:
-            categories["Complex"].append(op)
-        elif op in ["add", "subtract", "multiply", "divide", "gt", "lt", "eq", "ne", "ge", "le",
-                    "logical_and", "logical_or", "logical_xor", "atan2", "hypot", "logaddexp",
-                    "logaddexp2", "maximum", "minimum", "pow", "fmod", "remainder",
-                    "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
-                    "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
-                    "addalpha", "subalpha", "isclose"] or op.endswith("_"):
-            categories["Binary"].append(op)
-        else:
-            categories["Unary"].append(op)
+        categories[categorize_operation(op)].append(op)
 
     for category, ops in categories.items():
         if ops:
@@ -459,9 +481,18 @@ def print_supported_operations(quiet: bool = False) -> None:
 
 
 def generate_profile_name(test_cmd: str) -> str:
-    """Generate a profile name from the test command/path."""
+    """Generate a profile name from the test command/path.
+
+    The profiler uses the name as a directory, so an explicit parametrized id
+    (``file.py::test_x[a/b]``) is folded into a safe suffix (``test_x_a_b``),
+    the same way per-case runs name their profiles.
+    """
     if "::" in test_cmd:
-        return test_cmd.split("::")[-1]
+        node, bracket, params = test_cmd.partition("[")
+        base = node.split("::")[-1]
+        if bracket and test_cmd.endswith("]") and base:
+            return f"{base}_{sanitize_for_name(params[:-1])}"
+        return base or "profile"
     if test_cmd.endswith(".py"):
         filename = os.path.splitext(os.path.basename(test_cmd))[0]
         return filename
@@ -520,15 +551,26 @@ def parse_args(argv: List[str]) -> Tuple:
         sys.exit(2)
 
     for arg in remaining:
-        if arg.endswith(".py") or "::" in arg or os.path.exists(arg):
+        # A bare word that names an operation is the operation, even when a
+        # file or directory of the same name (log, max, var, ...) happens to
+        # exist in the current directory. Anything written as a path
+        # (./log, tests/log, log.py) is still treated as a test path.
+        is_bare_word = "/" not in arg and os.sep not in arg
+        if arg.endswith(".py") or "::" in arg:
             test_cmd = arg
-        elif arg.lower() == "pytest":
+        elif arg.lower() == "pytest" and not os.path.exists(arg):
             continue
-        elif is_operation_name(arg):
-            operation_name = arg
+        elif is_bare_word and is_operation_name(arg):
+            if os.path.exists(arg) and not args.quiet:
+                print(f"Note: '{arg}' is also a path in this directory; profiling the "
+                      f"operation. Use ./{arg} to profile the path instead.")
+            # Operation names are lower-case; accept any casing on the CLI.
+            operation_name = arg.lower()
             test_method = get_test_method_for_operation(operation_name)
             test_file_path = get_test_file_path()
             test_cmd = f"{test_file_path}::TestEltwiseOperations::{test_method}"
+        elif os.path.exists(arg):
+            test_cmd = arg
         else:
             name = arg
 
@@ -591,28 +633,73 @@ def parse_args(argv: List[str]) -> Tuple:
     return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split, json_path
 
 
-def find_tt_metal_path() -> str:
-    """Find tt-metal directory path in order of preference."""
-    pythonpath = os.environ.get('PYTHONPATH', '')
-    if pythonpath:
-        for path in pythonpath.split(os.pathsep):
-            if 'tt-metal' in path:
-                if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
-                    if os.path.exists(path) and os.path.isdir(path):
-                        return path
-                parent = os.path.dirname(path)
-                if os.path.basename(parent) == 'tt-metal' and os.path.isdir(parent):
-                    return parent
+TRACY_TOOL_RELPATH = os.path.join("tools", "tracy", "profile_this.py")
 
-    cwd = os.getcwd()
-    current = cwd
+
+def _has_tracy_tool(path: str) -> bool:
+    """True when ``path`` looks like a tt-metal checkout (it has the profiler)."""
+    return bool(path) and os.path.isfile(os.path.join(path, TRACY_TOOL_RELPATH))
+
+
+def _ancestors(path: str) -> List[str]:
+    """``path`` followed by each of its parent directories, up to the root."""
+    chain = []
+    current = os.path.abspath(path)
     while True:
-        if os.path.basename(current) == 'tt-metal':
-            return current
+        chain.append(current)
         parent = os.path.dirname(current)
         if parent == current:  # reached the filesystem root
-            break
+            return chain
         current = parent
+
+
+def find_tt_metal_path() -> str:
+    """Find the tt-metal checkout, in order of preference.
+
+    A directory is recognised by what it contains (the tracy profiler script),
+    so a checkout does not have to be called ``tt-metal``. Search order:
+
+    1. ``PYTHONPATH`` entries (and their parent directory)
+    2. ``TT_METAL_HOME``, the variable tt-metal's own setup uses
+    3. the current directory and its parents
+
+    When nothing contains the profiler, the older name-based guess is used so
+    the caller can still report where it looked.
+    """
+    pythonpath_entries = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]
+
+    for path in pythonpath_entries:
+        for candidate in (path, os.path.dirname(path.rstrip(os.sep))):
+            if _has_tracy_tool(candidate):
+                return candidate.rstrip(os.sep) or candidate
+
+    tt_metal_home = os.environ.get('TT_METAL_HOME', '').strip()
+    if tt_metal_home:
+        tt_metal_home = os.path.expanduser(tt_metal_home)
+        if _has_tracy_tool(tt_metal_home):
+            return tt_metal_home.rstrip(os.sep) or tt_metal_home
+
+    cwd = os.getcwd()
+    for candidate in _ancestors(cwd):
+        if _has_tracy_tool(candidate):
+            return candidate
+
+    # Fallback: nothing has the profiler. Guess by directory name.
+    for path in pythonpath_entries:
+        if 'tt-metal' in path:
+            if path.endswith('tt-metal') or os.path.basename(path) == 'tt-metal':
+                if os.path.exists(path) and os.path.isdir(path):
+                    return path
+            parent = os.path.dirname(path)
+            if os.path.basename(parent) == 'tt-metal' and os.path.isdir(parent):
+                return parent
+
+    if tt_metal_home and os.path.isdir(tt_metal_home):
+        return tt_metal_home
+
+    for candidate in _ancestors(cwd):
+        if os.path.basename(candidate) == 'tt-metal':
+            return candidate
 
     return cwd
 
@@ -628,22 +715,29 @@ def build_profile_command(name: str, test_cmd: str) -> str:
     name_arg = f"-n {shlex.quote(name)} " if name else ""
     tt_metal_path = find_tt_metal_path()
 
-    tracy_tool = os.path.join(tt_metal_path, "tools", "tracy", "profile_this.py")
+    tracy_tool = os.path.join(tt_metal_path, TRACY_TOOL_RELPATH)
     if not os.path.exists(tracy_tool):
-        print(f"Warning: Tracy tool not found at {tracy_tool}")
+        # Nothing can be profiled without it: stop here instead of running a
+        # command that cannot exist and reporting a confusing "CSV not found".
+        print(f"❌ Tracy tool not found at {tracy_tool}")
         print(f"   Detected tt-metal path: {tt_metal_path}")
-        print(f"   Please ensure:")
-        print(f"   1. tt-metal is installed correctly, and")
-        print(f"   2. Either:")
-        print(f"      - Add tt-metal to PYTHONPATH: export PYTHONPATH=/path/to/tt-metal")
-        print(f"      - Run from within tt-metal directory: cd /path/to/tt-metal")
+        print(f"   Point ttperf at your tt-metal checkout with one of:")
+        print(f"      - export PYTHONPATH=/path/to/tt-metal")
+        print(f"      - export TT_METAL_HOME=/path/to/tt-metal")
+        print(f"      - cd /path/to/tt-metal   (any subdirectory works)")
+        sys.exit(1)
 
     inner_cmd = f"pytest {shlex.quote(test_cmd)}"
     return f"{shlex.quote(tracy_tool)} {name_arg}-c {shlex.quote(inner_cmd)}"
 
 
 def extract_config_from_csv(csv_path: str) -> dict:
-    """Extract test configuration from the CSV file."""
+    """Extract test configuration from the first row of the CSV file.
+
+    Only values the CSV actually contains are returned: a missing or empty
+    column is left out rather than replaced by a default, so the summary and
+    the JSON report never show a configuration that was not measured.
+    """
     config: dict = {}
     try:
         import pandas as pd
@@ -651,31 +745,44 @@ def extract_config_from_csv(csv_path: str) -> dict:
         if len(df) > 0:
             row = df.iloc[0]
 
-            def parse_dim(dim_str: str) -> str:
-                if isinstance(dim_str, str) and '[' in dim_str:
-                    return dim_str.split('[')[0]
-                return str(dim_str)
+            def cell(*columns: str) -> Optional[str]:
+                """First non-empty value among ``columns``, as text."""
+                for column in columns:
+                    if column not in row.index:
+                        continue
+                    value = row[column]
+                    if pd.isna(value):
+                        continue
+                    text = str(value).strip()
+                    if text:
+                        return text
+                return None
 
-            w = parse_dim(row.get('INPUT_0_W_PAD[LOGICAL]', '1'))
-            z = parse_dim(row.get('INPUT_0_Z_PAD[LOGICAL]', '1'))
-            y = parse_dim(row.get('INPUT_0_Y_PAD[LOGICAL]', '32'))
-            x = parse_dim(row.get('INPUT_0_X_PAD[LOGICAL]', '32'))
-            config['shape'] = f"{w}, {z}, {y}, {x}"
+            dims = []
+            for axis in ('W', 'Z', 'Y', 'X'):
+                dim = cell(f'INPUT_0_{axis}_PAD[LOGICAL]')
+                if dim is None:
+                    continue
+                # Cells look like "32[32]" (padded[logical]); keep the first.
+                dim = dim.split('[')[0].strip()
+                if dim.endswith('.0'):  # a numeric column read as float
+                    dim = dim[:-2]
+                if dim:
+                    dims.append(dim)
+            if dims:
+                config['shape'] = ", ".join(dims)
 
-            output_dtype = row.get('OUTPUT_0_DATATYPE', row.get('INPUT_0_DATATYPE', 'BFLOAT16'))
-            config['dtype'] = output_dtype.lower() if isinstance(output_dtype, str) else 'bfloat16'
+            dtype = cell('OUTPUT_0_DATATYPE', 'INPUT_0_DATATYPE')
+            if dtype:
+                config['dtype'] = dtype.lower()
 
-            output_layout = row.get('OUTPUT_0_LAYOUT', row.get('INPUT_0_LAYOUT', 'TILE'))
-            config['layout'] = output_layout.lower() if isinstance(output_layout, str) else 'tile'
+            layout = cell('OUTPUT_0_LAYOUT', 'INPUT_0_LAYOUT')
+            if layout:
+                config['layout'] = layout.lower()
 
-            output_memory = row.get('OUTPUT_0_MEMORY', row.get('INPUT_0_MEMORY', 'DEV_1_DRAM_INTERLEAVED'))
-            if isinstance(output_memory, str):
-                if 'L1' in output_memory.upper():
-                    config['memory_config'] = 'l1'
-                else:
-                    config['memory_config'] = 'dram'
-            else:
-                config['memory_config'] = 'dram'
+            memory = cell('OUTPUT_0_MEMORY', 'INPUT_0_MEMORY')
+            if memory:
+                config['memory_config'] = 'l1' if 'L1' in memory.upper() else 'dram'
 
     except Exception as e:
         logger.warning("Could not extract config from CSV: %s", e)
@@ -817,7 +924,12 @@ def print_test_summary(
                 config_str.append(f"{key}={test_info['config'][key]}")
         print(f"Configuration: {', '.join(config_str)}")
     else:
-        expected_config = get_expected_config_for_operation(test_info['test_name'])
+        # Only a bundled operation has a known default configuration; for any
+        # other test there is nothing to expect.
+        expected_config = (
+            get_expected_config_for_operation(test_info['test_name'])
+            if is_operation_name(test_info['test_name']) else None
+        )
         if expected_config:
             config_str = []
             for key in ('shape', 'dtype', 'layout', 'memory_config'):
@@ -838,6 +950,29 @@ def sanitize_for_name(label: str) -> str:
     return (cleaned[:80] or 'case')
 
 
+def _resolve_collected_file(collected: str, target_dir: str) -> Optional[str]:
+    """Map a file from ``pytest --collect-only`` output to a usable path.
+
+    pytest prints node ids relative to its rootdir, which is some parent of the
+    target directory and not necessarily the current directory. Returns the
+    file's path (relative to the cwd when ``target_dir`` is relative), or None
+    when it cannot be found inside ``target_dir``.
+    """
+    target_abs = os.path.abspath(target_dir)
+    if os.path.isabs(collected):
+        candidates = [collected]
+    else:
+        candidates = [os.path.join(base, collected) for base in _ancestors(target_abs)]
+    for candidate in candidates:
+        candidate = os.path.normpath(candidate)
+        if not os.path.isfile(candidate):
+            continue
+        if os.path.commonpath([candidate, target_abs]) != target_abs:
+            continue
+        return candidate if os.path.isabs(target_dir) else os.path.relpath(candidate)
+    return None
+
+
 def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, str]]:
     """Enumerate individual (parametrized) test cases for a test target.
 
@@ -847,6 +982,7 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
     when collection is not possible or only one case exists.
     """
     file_path = test_cmd.split('::', 1)[0]
+    target_is_dir = os.path.isdir(file_path)
 
     def single() -> List[Dict[str, str]]:
         label = test_cmd.split('::', 1)[1] if '::' in test_cmd else os.path.basename(test_cmd)
@@ -880,14 +1016,77 @@ def enumerate_test_cases(test_cmd: str, quiet: bool = False) -> List[Dict[str, s
             continue
         if line.startswith(('<', 'ERROR', 'E ', 'warning', 'WARNING', 'platform', 'rootdir')):
             continue
-        in_file_id = line.split('::', 1)[1]
-        node_cmd = f"{file_path}::{in_file_id}"
+        collected_file, in_file_id = line.split('::', 1)
+        if target_is_dir:
+            # A directory holds several files: each case must be addressed by
+            # its own file, and the label says which file it came from.
+            node_file = _resolve_collected_file(collected_file, file_path)
+            if node_file is None:
+                logger.debug("Cannot locate collected file %s; not splitting", collected_file)
+                return single()
+            label = f"{os.path.relpath(node_file, file_path)}::{in_file_id}"
+        else:
+            node_file = file_path
+            label = in_file_id
+        node_cmd = f"{node_file}::{in_file_id}"
         if node_cmd in seen:
             continue
         seen.add(node_cmd)
-        cases.append({'cmd': node_cmd, 'label': in_file_id})
+        cases.append({'cmd': node_cmd, 'label': label})
 
     return cases or single()
+
+
+def stop_profiler(process: "subprocess.Popen", grace: float = 10.0) -> None:
+    """Stop a running profiler and every process it started.
+
+    Sends Ctrl-C (SIGINT) to the profiler's process group first, so tracy and
+    pytest can shut the device down cleanly, then SIGTERM, then SIGKILL, each
+    after ``grace`` seconds. A second Ctrl-C while waiting skips to SIGKILL.
+    """
+    if os.name != 'posix':
+        process.terminate()
+        return
+
+    pgid = process.pid  # start_new_session made the shell the group leader
+
+    def send(sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def group_alive() -> bool:
+        process.poll()  # reap the shell so it does not linger as a zombie
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            send(sig)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if not group_alive():
+                    return
+                time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    send(signal.SIGKILL)
+    # Wait for the whole group, not just the shell: its children disappear a
+    # moment later, once they have exited and been reaped.
+    deadline = time.monotonic() + 2
+    while group_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def _exit_on_sigterm(signum, frame) -> None:
+    """SIGTERM handler: unwind like sys.exit so cleanup and the report run."""
+    sys.exit(128 + signum)
 
 
 def profile_one(name: str, test_cmd: str, debug: bool) -> str:
@@ -905,6 +1104,10 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
         stderr=subprocess.STDOUT,
         universal_newlines=True,
         bufsize=1,
+        # Own session (and so own process group): the shell, profile_this.py,
+        # pytest and the capture tool can then be stopped together instead of
+        # leaving strays that keep the device busy.
+        start_new_session=(os.name == 'posix'),
     )
 
     output_lines: List[str] = []
@@ -914,9 +1117,13 @@ def profile_one(name: str, test_cmd: str, debug: bool) -> str:
                 print(line, end="")
             output_lines.append(line)
     except KeyboardInterrupt:
-        process.terminate()
+        stop_profiler(process)
         print("❌ Aborted.")
         sys.exit(130)
+    except SystemExit:
+        # ttperf itself was asked to terminate (see _exit_on_sigterm).
+        stop_profiler(process)
+        raise
 
     process.wait()
     return "".join(output_lines)
@@ -948,25 +1155,174 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     print("=" * 60)
 
 
-def write_json_report(path: str, name: str, results: List[dict]) -> None:
-    """Write a machine-readable summary of a run (one entry per profiled case)."""
+def _json_config(config: Optional[dict]) -> dict:
+    """A case's configuration as it appears in the JSON report."""
+    return {k: (list(v) if isinstance(v, tuple) else v) for k, v in (config or {}).items()}
+
+
+def _valid_duration(value) -> bool:
+    """True for a finite, positive number (and not a bool)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
+
+
+def _comparable(value) -> str:
+    """Normalise a config value so equal settings compare equal."""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value)
+    return str(value).strip().strip('()[]').lower()
+
+
+def parse_compare_args(argv: List[str]) -> Tuple[Optional[str], Optional[float], List[str]]:
+    """Pull ``--baseline`` / ``--max-regression`` out of argv.
+
+    Returns ``(baseline_path, max_regression_pct, remaining_argv)``. Kept apart
+    from parse_args so the options that describe *what to run* stay separate
+    from the ones that describe *what to compare the result with*.
+    """
+    parser = argparse.ArgumentParser(prog='ttperf', add_help=False, allow_abbrev=False)
+    parser.add_argument('--baseline', type=str, default=None)
+    parser.add_argument('--max-regression', type=float, default=None)
+    args, remaining = parser.parse_known_args(argv)
+
+    if args.max_regression is not None:
+        if not args.max_regression >= 0 or not math.isfinite(args.max_regression):
+            print(f"❌ Invalid --max-regression: {args.max_regression}. Expected a percentage >= 0, e.g. 5")
+            sys.exit(2)
+        if not args.baseline:
+            print("❌ --max-regression needs --baseline FILE to compare against.")
+            sys.exit(2)
+
+    baseline = os.path.expanduser(args.baseline) if args.baseline else None
+    return baseline, args.max_regression, remaining
+
+
+def load_baseline(path: str) -> Optional[Dict[str, dict]]:
+    """Load a previous ``--json`` report as ``{test label: case}``.
+
+    Returns None when the file does not exist (e.g. the very first run) and
+    raises ValueError when it exists but is not a ttperf report.
+    """
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'r') as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot read it ({e})")
+    cases = data.get('cases') if isinstance(data, dict) else None
+    if not isinstance(cases, list):
+        raise ValueError("it is not a ttperf --json report (no 'cases' list)")
+    baseline: Dict[str, dict] = {}
+    for case in cases:
+        if isinstance(case, dict) and isinstance(case.get('test'), str):
+            baseline[case['test']] = case
+    return baseline
+
+
+def compare_with_baseline(results: List[dict], baseline: Dict[str, dict],
+                          max_regression: Optional[float] = None) -> List[str]:
+    """Annotate each result with its baseline duration and percentage change.
+
+    Adds ``baseline_ns``, ``change_pct`` and ``baseline_note`` to every entry
+    of ``results`` and returns the labels of the cases that got slower by more
+    than ``max_regression`` percent. A case is only compared when both runs
+    have a duration and were measured with the same configuration; otherwise
+    the note says why not, and the case never counts as a regression.
+    """
+    regressions: List[str] = []
+    for r in results:
+        r['baseline_ns'] = None
+        r['change_pct'] = None
+        r['baseline_note'] = None
+        base = baseline.get(r.get('label'))
+        if base is None:
+            r['baseline_note'] = 'not in baseline'
+            continue
+        base_ns = base.get('device_kernel_duration_ns')
+        if not _valid_duration(base_ns):
+            r['baseline_note'] = 'baseline has no duration'
+            continue
+        r['baseline_ns'] = float(base_ns)
+        if not _valid_duration(r.get('duration')):
+            r['baseline_note'] = 'no duration in this run'
+            continue
+        base_config = base.get('config') if isinstance(base.get('config'), dict) else {}
+        config = r.get('config') or {}
+        # Compare the settings both runs recorded. A run with explicit flags
+        # stores the shape as a list and a plain run as "1, 1, 32, 32".
+        if any(_comparable(base_config[k]) != _comparable(config[k])
+               for k in base_config.keys() & config.keys()):
+            r['baseline_note'] = 'configuration changed'
+            continue
+        r['change_pct'] = (r['duration'] - r['baseline_ns']) / r['baseline_ns'] * 100.0
+        if max_regression is not None and r['change_pct'] > max_regression:
+            regressions.append(r['label'])
+    return regressions
+
+
+def print_baseline_comparison(results: List[dict], baseline_path: str,
+                              max_regression: Optional[float], regressions: List[str]) -> None:
+    """Print how each case moved against the baseline report."""
+    print("\n" + "=" * 60)
+    print(f"BASELINE COMPARISON ({baseline_path})")
+    print("=" * 60)
+    for r in results:
+        print(f"{r['label']}")
+        if r.get('change_pct') is None:
+            print(f"    Not compared: {r.get('baseline_note')}")
+            continue
+        flag = ""
+        if r['label'] in regressions:
+            flag = f"  REGRESSION (limit +{max_regression:g}%)"
+        print(f"    Baseline: {r['baseline_ns']:.2f} ns")
+        print(f"    Now:      {r['duration']:.2f} ns")
+        print(f"    Change:   {r['change_pct']:+.2f}%{flag}")
+    print("=" * 60)
+    if max_regression is not None:
+        if regressions:
+            print(f"❌ {len(regressions)} case(s) slower than the baseline by more than {max_regression:g}%.")
+        else:
+            print(f"No case is slower than the baseline by more than {max_regression:g}%.")
+
+
+def write_json_report(path: str, name: str, results: List[dict],
+                      comparison: Optional[dict] = None) -> None:
+    """Write a machine-readable summary of a run (one entry per profiled case).
+
+    ``comparison`` (set when ``--baseline`` was used) adds the baseline figures
+    to each case and a top-level ``baseline`` block; a regression beyond the
+    allowed limit makes ``ok`` false, matching the exit status.
+    """
+    regressions = (comparison or {}).get('regressions') or []
+    cases = []
+    for r in results:
+        case = {
+            'test': r.get('label'),
+            'status': r.get('status', 'unknown'),
+            'device_kernel_duration_ns': r.get('duration'),
+            'csv_path': r.get('csv_path'),
+            'copied_to': r.get('copied'),
+            'config': _json_config(r.get('config')),
+        }
+        if comparison is not None:
+            case['baseline_duration_ns'] = r.get('baseline_ns')
+            case['change_pct'] = r.get('change_pct')
+            case['baseline_note'] = r.get('baseline_note')
+        cases.append(case)
     report = {
         'ttperf_version': __version__,
         'profile': name,
-        'ok': bool(results) and all(r.get('status') == 'PASSED' for r in results),
-        'cases': [
-            {
-                'test': r.get('label'),
-                'status': r.get('status', 'unknown'),
-                'device_kernel_duration_ns': r.get('duration'),
-                'csv_path': r.get('csv_path'),
-                'copied_to': r.get('copied'),
-                'config': {k: (list(v) if isinstance(v, tuple) else v)
-                           for k, v in (r.get('config') or {}).items()},
-            }
-            for r in results
-        ],
+        'ok': (bool(results) and all(r.get('status') == 'PASSED' for r in results)
+               and not regressions),
+        'cases': cases,
     }
+    if comparison is not None:
+        report['baseline'] = {
+            'path': comparison.get('path'),
+            'max_regression_pct': comparison.get('max_regression'),
+            'regressions': list(regressions),
+        }
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     with open(path, 'w') as f:
@@ -1027,6 +1383,32 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     return test_info['status'] == 'PASSED'
 
 
+def case_profile_names(name: str, cases: List[Dict[str, str]]) -> List[str]:
+    """Profile name for each case of a per-case run; every name is distinct.
+
+    Normally just the parametrization part is appended, to avoid repeating the
+    method name (already in the base name). When that is not unique — two
+    tests sharing a parameter id, or the same test in two files of a directory
+    — the whole label is used, so one case's profile never lands on another's.
+    """
+    def short(label: str) -> str:
+        start, end = label.find('['), label.rfind(']')
+        return sanitize_for_name(label[start + 1:end] if 0 <= start < end else label)
+
+    suffixes = [short(case['label']) for case in cases]
+    names: List[str] = []
+    used = set()
+    for index, (case, suffix) in enumerate(zip(cases, suffixes), 1):
+        if suffixes.count(suffix) > 1:
+            suffix = sanitize_for_name(case['label'])
+        candidate = f"{name}_{suffix}"
+        if candidate in used:
+            candidate = f"{candidate}_{index}"
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
 def run_per_case(name, cases, debug, quiet, output_dir,
                  results: Optional[List[dict]] = None) -> bool:
     """Profile each test case individually and print a per-case summary.
@@ -1039,12 +1421,9 @@ def run_per_case(name, cases, debug, quiet, output_dir,
 
     if results is None:
         results = []
+    case_names = case_profile_names(name, cases)
     for i, case in enumerate(cases, 1):
-        # Use just the parametrization part as the profile-name suffix to avoid
-        # repeating the method name (which is already in the base name).
-        bracket = re.search(r'\[(.*)\]', case['label'])
-        suffix = sanitize_for_name(bracket.group(1) if bracket else case['label'])
-        case_name = f"{name}_{suffix}"
+        case_name = case_names[i - 1]
         if not quiet:
             print(f"[{i}/{len(cases)}] {case['label']}")
 
@@ -1085,7 +1464,24 @@ def main() -> None:
         print_help()
         sys.exit(0)
 
-    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(sys.argv[1:])
+    baseline_path, max_regression, argv = parse_compare_args(sys.argv[1:])
+    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(argv)
+
+    # Read the baseline before profiling: a bad file should fail in a second,
+    # not after the run, and `--baseline X --json X` must see the old X.
+    baseline = None
+    if baseline_path:
+        try:
+            baseline = load_baseline(baseline_path)
+        except ValueError as e:
+            print(f"❌ Cannot use baseline {baseline_path}: {e}")
+            sys.exit(1)
+        if baseline is None:
+            if max_regression is not None:
+                print(f"❌ Baseline file not found: {baseline_path}")
+                print("   --max-regression needs an existing report from an earlier 'ttperf --json' run.")
+                sys.exit(1)
+            print(f"Note: baseline file not found: {baseline_path} (nothing to compare against yet)")
 
     # Operation-name runs map to a single (non-parametrized) test method, so
     # there's nothing to split — profile them directly.
@@ -1097,12 +1493,32 @@ def main() -> None:
             print("Collecting test cases...")
         cases = enumerate_test_cases(test_cmd, quiet=quiet)
 
+    # A plain SIGTERM (CI timeout, `kill`) would end ttperf on the spot and
+    # leave the profiler running. Turn it into a normal exit instead, so the
+    # profiler is stopped and the JSON report is still written.
+    previous_sigterm = None
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        pass  # not the main thread, or no SIGTERM on this platform
+
     results: List[dict] = []
+    comparison: Optional[dict] = None
     try:
         if len(cases) <= 1:
             ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir, results)
         else:
             ok = run_per_case(name, cases, debug, quiet, output_dir, results)
+        if baseline is not None:
+            regressions = compare_with_baseline(results, baseline, max_regression)
+            comparison = {
+                'path': baseline_path,
+                'max_regression': max_regression,
+                'regressions': regressions,
+            }
+            print_baseline_comparison(results, baseline_path, max_regression, regressions)
+            if regressions:
+                ok = False
     except SystemExit:
         raise
     except Exception as e:
@@ -1113,11 +1529,16 @@ def main() -> None:
         # Written on failures too, so CI always gets a report to inspect.
         if json_path:
             try:
-                write_json_report(json_path, name, results)
+                write_json_report(json_path, name, results, comparison)
                 if not quiet:
                     print(f"JSON report written to: {json_path}")
             except OSError as e:
                 print(f"❌ Could not write JSON report to {json_path}: {e}")
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
 
     if not ok:
         sys.exit(1)

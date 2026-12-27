@@ -170,6 +170,18 @@ class TestGenerateProfileName(unittest.TestCase):
         result = t.generate_profile_name("some_dir")
         self.assertEqual(result, "some_dir")
 
+    def test_explicit_parametrized_case_gets_a_directory_safe_name(self):
+        # the profiler uses the name as a directory: no slashes or brackets
+        self.assertEqual(t.generate_profile_name("f.py::test_foo[1/2 x]"), "test_foo_1_2_x")
+        self.assertEqual(t.generate_profile_name("f.py::TestA::test_foo[a::b]"), "test_foo_a_b")
+        self.assertEqual(t.generate_profile_name("f.py::test_foo[]"), "test_foo_case")
+
+    def test_matches_the_per_case_naming(self):
+        # `ttperf f.py::test_foo[x-1]` and the split run of f.py::test_foo agree
+        explicit = t.generate_profile_name("f.py::test_foo[x-1]")
+        per_case = f"{t.generate_profile_name('f.py::test_foo')}_{t.sanitize_for_name('x-1')}"
+        self.assertEqual(explicit, per_case)
+
 
 # ---------------------------------------------------------------------------
 # load_config_file
@@ -418,6 +430,84 @@ class TestEnumerateTestCases(unittest.TestCase):
         with patch('subprocess.run', side_effect=RuntimeError("boom")):
             cases = t.enumerate_test_cases("/abs/tests/foo.py")
         self.assertEqual(len(cases), 1)
+
+    def _project(self, tmp):
+        """<tmp>/proj is the pytest rootdir; tests live in proj/sub/tests."""
+        tests_dir = os.path.join(tmp, 'proj', 'sub', 'tests')
+        os.makedirs(os.path.join(tests_dir, 'nested'))
+        for rel in ('test_a.py', 'test_b.py', os.path.join('nested', 'test_c.py')):
+            with open(os.path.join(tests_dir, rel), 'w') as f:
+                f.write("def test_x(): pass\n")
+        # what `pytest --collect-only -q` prints: ids relative to the rootdir
+        stdout = (
+            "sub/tests/nested/test_c.py::test_x\n"
+            "sub/tests/test_a.py::test_x[1]\n"
+            "sub/tests/test_a.py::test_x[2]\n"
+            "sub/tests/test_b.py::test_x[1]\n"
+            "\n4 tests collected in 0.05s\n"
+        )
+        return tests_dir, MagicMock(stdout=stdout)
+
+    def test_directory_target_addresses_each_case_by_its_file(self):
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, fake = self._project(tmp)
+            try:
+                # run from a subdirectory of the rootdir, as in a tt-metal checkout
+                os.chdir(os.path.join(tmp, 'proj', 'sub'))
+                with patch('subprocess.run', return_value=fake):
+                    cases = t.enumerate_test_cases("tests")
+                self.assertEqual([c['cmd'] for c in cases], [
+                    os.path.join("tests", "nested", "test_c.py") + "::test_x",
+                    os.path.join("tests", "test_a.py") + "::test_x[1]",
+                    os.path.join("tests", "test_a.py") + "::test_x[2]",
+                    os.path.join("tests", "test_b.py") + "::test_x[1]",
+                ])
+                for case in cases:
+                    self.assertTrue(os.path.isfile(case['cmd'].split('::')[0]), case)
+                # same-named tests in different files stay distinguishable
+                self.assertEqual([c['label'] for c in cases], [
+                    os.path.join("nested", "test_c.py") + "::test_x",
+                    "test_a.py::test_x[1]", "test_a.py::test_x[2]", "test_b.py::test_x[1]",
+                ])
+            finally:
+                os.chdir(old_cwd)
+
+    def test_absolute_directory_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, fake = self._project(tmp)
+            with patch('subprocess.run', return_value=fake):
+                cases = t.enumerate_test_cases(tests_dir)
+            self.assertEqual(len(cases), 4)
+            self.assertEqual(cases[1]['cmd'], os.path.join(tests_dir, "test_a.py") + "::test_x[1]")
+
+    def test_directory_target_is_not_split_when_files_cannot_be_located(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir, _ = self._project(tmp)
+            fake = MagicMock(stdout="somewhere/else/test_z.py::test_x\n")
+            with patch('subprocess.run', return_value=fake):
+                cases = t.enumerate_test_cases(tests_dir)
+            self.assertEqual(cases, [{'cmd': tests_dir, 'label': os.path.basename(tests_dir)}])
+
+
+class TestCaseProfileNames(unittest.TestCase):
+
+    def _names(self, labels):
+        return t.case_profile_names("p", [{'cmd': l, 'label': l} for l in labels])
+
+    def test_parametrization_is_the_suffix(self):
+        self.assertEqual(self._names(["test_x[a-1]", "test_x[b 2]"]), ["p_a_1", "p_b_2"])
+
+    def test_unparametrized_cases_use_the_label(self):
+        self.assertEqual(self._names(["test_x", "test_y"]), ["p_test_x", "p_test_y"])
+
+    def test_shared_parameter_ids_do_not_collide(self):
+        names = self._names(["test_a.py::test_x[1]", "test_b.py::test_x[1]", "test_a.py::test_x[2]"])
+        self.assertEqual(names, ["p_test_a_py_test_x_1", "p_test_b_py_test_x_1", "p_2"])
+
+    def test_names_are_always_distinct(self):
+        names = self._names(["test_x[a b]", "test_x[a-b]", "test_x[a_b]"])
+        self.assertEqual(len(set(names)), 3)
 
 
 # ---------------------------------------------------------------------------
@@ -679,6 +769,193 @@ class TestFindTtMetalPath(unittest.TestCase):
                 os.chdir(old_cwd)
 
 
+    def _checkout(self, parent, name):
+        """Create a directory that contains the tracy profiler script."""
+        root = os.path.join(parent, name)
+        os.makedirs(os.path.join(root, 'tools', 'tracy'))
+        with open(os.path.join(root, 'tools', 'tracy', 'profile_this.py'), 'w') as f:
+            f.write("#!/usr/bin/env python3\n")
+        return root
+
+    def _find(self, env, cwd):
+        old_cwd = os.getcwd()
+        clean = {'PYTHONPATH': '', 'TT_METAL_HOME': ''}
+        clean.update(env)
+        try:
+            os.chdir(cwd)
+            with patch.dict(os.environ, clean):
+                return os.path.realpath(t.find_tt_metal_path())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_checkout_with_another_name_is_found_from_a_subdirectory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'metal-fork')
+            nested = os.path.join(root, 'tests', 'ttnn')
+            os.makedirs(nested)
+            self.assertEqual(self._find({}, nested), os.path.realpath(root))
+
+    def test_tt_metal_home_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'checkout')
+            self.assertEqual(self._find({'TT_METAL_HOME': root + os.sep}, tmp),
+                             os.path.realpath(root))
+
+    def test_pythonpath_entry_with_another_name_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'checkout')
+            env = {'PYTHONPATH': os.pathsep.join(['/somewhere/else', root])}
+            self.assertEqual(self._find(env, tmp), os.path.realpath(root))
+
+    def test_pythonpath_wins_over_tt_metal_home_and_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._checkout(tmp, 'first')
+            second = self._checkout(tmp, 'second')
+            third = self._checkout(tmp, 'third')
+            env = {'PYTHONPATH': first, 'TT_METAL_HOME': second}
+            self.assertEqual(self._find(env, third), os.path.realpath(first))
+            self.assertEqual(self._find({'TT_METAL_HOME': second}, third),
+                             os.path.realpath(second))
+
+    def test_tt_metal_home_without_profiler_does_not_hide_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp, 'tt-metal')
+            self.assertEqual(self._find({'TT_METAL_HOME': tmp}, root), os.path.realpath(root))
+
+
+class TestMissingTracyTool(unittest.TestCase):
+
+    def test_exits_with_guidance_instead_of_running_a_missing_tool(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(t, 'find_tt_metal_path', return_value=tmp), \
+             patch('builtins.print') as mock_print:
+            with self.assertRaises(SystemExit) as ctx:
+                t.build_profile_command("p", "tests/foo.py")
+        self.assertEqual(ctx.exception.code, 1)
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        self.assertIn("Tracy tool not found", printed)
+        self.assertIn("TT_METAL_HOME", printed)
+
+    def test_profiler_is_never_started_when_the_tool_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(t, 'find_tt_metal_path', return_value=tmp), \
+             patch('builtins.print'), \
+             patch.object(t.subprocess, 'Popen') as popen:
+            with self.assertRaises(SystemExit):
+                t.profile_one("p", "tests/foo.py", debug=False)
+        popen.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Operation names vs. paths that happen to share the name
+# ---------------------------------------------------------------------------
+
+class TestOperationNameResolution(unittest.TestCase):
+
+    def _parse_in(self, cwd, argv):
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with patch.object(t, 'load_config_file', return_value={}), \
+                 patch('builtins.print') as mock_print:
+                result = t.parse_args(argv)
+        finally:
+            os.chdir(old_cwd)
+            for key in list(os.environ):
+                if key.startswith('TTPERF_CUSTOM_'):
+                    del os.environ[key]
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        return result, printed
+
+    def test_operation_wins_over_same_named_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'log'))
+            (name, test_cmd, *_), printed = self._parse_in(tmp, ['log'])
+        self.assertTrue(test_cmd.endswith('::TestEltwiseOperations::test_log'))
+        self.assertEqual(name, 'test_log')
+        self.assertIn("./log", printed)
+
+    def test_explicit_path_is_still_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'log'))
+            (_, test_cmd, *_), _ = self._parse_in(tmp, ['./log'])
+        self.assertEqual(test_cmd, './log')
+
+    def test_existing_non_operation_directory_is_a_test_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'my_tests'))
+            (_, test_cmd, *_), _ = self._parse_in(tmp, ['my_tests'])
+        self.assertEqual(test_cmd, 'my_tests')
+
+    def test_operation_name_is_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (_, test_cmd, _, custom, *_), _ = self._parse_in(
+                tmp, ['BITWISE_AND', '--shape', '1,1,4,4'])
+        self.assertTrue(test_cmd.endswith('::test_bitwise_and'))
+        # bitwise operations only run on integers, whatever the casing
+        self.assertEqual(custom['dtype'], 'int32')
+
+
+# ---------------------------------------------------------------------------
+# Reported configuration — only what the CSV really contains
+# ---------------------------------------------------------------------------
+
+class TestExtractConfigFromCsv(unittest.TestCase):
+
+    def _config(self, header, row):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'ops.csv')
+            with open(path, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerow(row)
+            return t.extract_config_from_csv(path)
+
+    def test_full_row(self):
+        config = self._config(
+            ["DEVICE KERNEL DURATION [ns]", "INPUT_0_W_PAD[LOGICAL]", "INPUT_0_Z_PAD[LOGICAL]",
+             "INPUT_0_Y_PAD[LOGICAL]", "INPUT_0_X_PAD[LOGICAL]", "OUTPUT_0_DATATYPE",
+             "OUTPUT_0_LAYOUT", "OUTPUT_0_MEMORY"],
+            [100, "1[1]", "1[1]", "64[64]", "32[32]", "FLOAT32", "ROW_MAJOR", "DEV_1_L1_INTERLEAVED"],
+        )
+        self.assertEqual(config, {
+            'shape': '1, 1, 64, 32', 'dtype': 'float32',
+            'layout': 'row_major', 'memory_config': 'l1',
+        })
+
+    def test_missing_columns_are_not_invented(self):
+        config = self._config(["DEVICE KERNEL DURATION [ns]"], [100])
+        self.assertEqual(config, {})
+
+    def test_empty_cells_are_not_reported(self):
+        config = self._config(
+            ["DEVICE KERNEL DURATION [ns]", "INPUT_0_W_PAD[LOGICAL]", "OUTPUT_0_DATATYPE",
+             "INPUT_0_DATATYPE", "OUTPUT_0_MEMORY"],
+            [100, "", "", "INT32", ""],
+        )
+        self.assertEqual(config, {'dtype': 'int32'})
+
+    def test_plain_numeric_dimensions(self):
+        config = self._config(
+            ["INPUT_0_W_PAD[LOGICAL]", "INPUT_0_Z_PAD[LOGICAL]",
+             "INPUT_0_Y_PAD[LOGICAL]", "INPUT_0_X_PAD[LOGICAL]"],
+            [1, 1, 32, 32],
+        )
+        self.assertEqual(config, {'shape': '1, 1, 32, 32'})
+
+    def test_no_expected_config_for_tests_that_are_not_operations(self):
+        info = {'test_name': 'my_model_forward', 'status': 'PASSED', 'config': {}}
+        with patch('builtins.print') as mock_print:
+            t.print_test_summary(info, '/tmp/x.csv', 1.0)
+            other = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        info['test_name'] = 'add'
+        with patch('builtins.print') as mock_print:
+            t.print_test_summary(info, '/tmp/x.csv', 1.0)
+            op = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        self.assertIn("Configuration: Not detected", other)
+        self.assertIn("(expected)", op)
+
+
 # ---------------------------------------------------------------------------
 # Website data — public/ops.json must match what the CLI exposes
 # ---------------------------------------------------------------------------
@@ -702,6 +979,19 @@ class TestSiteOpsInSync(unittest.TestCase):
         self.assertEqual(site_ops, cli_ops,
                          "public/ops.json is stale — run: python3 web/generate_ops.py")
         self.assertEqual(data['count'], len(cli_ops))
+
+    def test_ops_json_categories_match_cli(self):
+        for op in self._load()['operations']:
+            self.assertEqual(op['category'], t.categorize_operation(op['name']), op['name'])
+
+    def test_categories(self):
+        self.assertEqual(t.categorize_operation('relu'), 'Unary')
+        self.assertEqual(t.categorize_operation('add'), 'Binary')
+        self.assertEqual(t.categorize_operation('add_'), 'Binary')
+        self.assertEqual(t.categorize_operation('add_bw'), 'Backward')
+        self.assertEqual(t.categorize_operation('where'), 'Ternary')
+        self.assertEqual(t.categorize_operation('sum'), 'Reduction')
+        self.assertEqual(t.categorize_operation('polar'), 'Complex')
 
     def test_ops_json_configs_match_cli(self):
         data = self._load()
@@ -918,3 +1208,242 @@ class TestMainWithFakeProfiler(unittest.TestCase):
         code, report = self._run(['tests/x.py::test_thing', '--no-split'], [output])
         self.assertEqual(code, 0)
         self.assertIsNone(report)
+
+    # -- --baseline / --max-regression ------------------------------------
+
+    def _baseline(self, cases):
+        import json
+        path = os.path.join(self.tmp.name, 'baseline.json')
+        with open(path, 'w') as f:
+            json.dump({'ttperf_version': 'x', 'profile': 'p', 'ok': True, 'cases': cases}, f)
+        return path
+
+    def _run_thing(self, duration, extra):
+        csv_path = self._csv('b.csv', [duration])
+        output = f"==== 1 passed in 1.00s ====\nOPs csv generated at: {csv_path}\n"
+        return self._run(
+            ['tests/x.py::test_thing', '--no-split', '--json', self.json_path] + extra, [output])
+
+    def test_baseline_change_is_reported_without_failing(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        code, report = self._run_thing(150.0, ['--baseline', base])
+        self.assertEqual(code, 0)
+        self.assertTrue(report['ok'])
+        case = report['cases'][0]
+        self.assertAlmostEqual(case['baseline_duration_ns'], 100.0)
+        self.assertAlmostEqual(case['change_pct'], 50.0)
+        self.assertEqual(report['baseline']['regressions'], [])
+
+    def test_regression_beyond_limit_exits_one(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        code, report = self._run_thing(106.0, ['--baseline', base, '--max-regression', '5'])
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'][0]['status'], 'PASSED')
+        self.assertEqual(report['baseline']['regressions'], ['test_thing'])
+        self.assertEqual(report['baseline']['max_regression_pct'], 5.0)
+
+    def test_change_within_limit_and_speedups_pass(self):
+        base = self._baseline([{'test': 'test_thing', 'device_kernel_duration_ns': 100.0}])
+        for duration in (104.0, 20.0):
+            code, report = self._run_thing(duration, ['--baseline', base, '--max-regression', '5'])
+            self.assertEqual(code, 0, duration)
+            self.assertTrue(report['ok'])
+
+    def test_same_file_can_be_baseline_and_report(self):
+        import json
+        os.makedirs(os.path.dirname(self.json_path))
+        with open(self.json_path, 'w') as f:
+            json.dump({'cases': [{'test': 'test_thing', 'device_kernel_duration_ns': 200.0}]}, f)
+        code, report = self._run_thing(100.0, ['--baseline', self.json_path])
+        self.assertEqual(code, 0)
+        self.assertAlmostEqual(report['cases'][0]['change_pct'], -50.0)
+        self.assertAlmostEqual(report['cases'][0]['device_kernel_duration_ns'], 100.0)
+
+    def test_missing_baseline_is_a_note_unless_gating(self):
+        missing = os.path.join(self.tmp.name, 'nope.json')
+        code, report = self._run_thing(100.0, ['--baseline', missing])
+        self.assertEqual(code, 0)
+        self.assertNotIn('baseline', report)
+        self.assertNotIn('change_pct', report['cases'][0])
+        os.remove(self.json_path)
+        code, report = self._run_thing(100.0, ['--baseline', missing, '--max-regression', '5'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(report)  # stopped before profiling anything
+
+    def test_unusable_baseline_stops_before_profiling(self):
+        bad = os.path.join(self.tmp.name, 'bad.json')
+        for content in ('not json', '[1, 2]', '{"cases": 3}'):
+            with open(bad, 'w') as f:
+                f.write(content)
+            code, report = self._run_thing(100.0, ['--baseline', bad])
+            self.assertEqual(code, 1, content)
+            self.assertIsNone(report)
+
+    def test_max_regression_argument_validation(self):
+        base = self._baseline([])
+        for extra in (['--max-regression', '5'],
+                      ['--baseline', base, '--max-regression', '-1'],
+                      ['--baseline', base, '--max-regression', 'nan']):
+            code, report = self._run_thing(100.0, extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIsNone(report)
+
+
+class TestCompareWithBaseline(unittest.TestCase):
+
+    def _result(self, label='t', duration=110.0, config=None):
+        return {'label': label, 'status': 'PASSED', 'duration': duration, 'config': config or {}}
+
+    def test_uncomparable_cases_never_count_as_regressions(self):
+        results = [
+            self._result('new'),
+            self._result('no_base_duration'),
+            self._result('zero_base'),
+            self._result('bool_base'),
+            self._result('no_duration_now', duration=None),
+            self._result('reshaped', duration=999.0, config={'shape': '1, 1, 64, 64'}),
+        ]
+        baseline = {
+            'no_base_duration': {'device_kernel_duration_ns': None},
+            'zero_base': {'device_kernel_duration_ns': 0},
+            'bool_base': {'device_kernel_duration_ns': True},
+            'no_duration_now': {'device_kernel_duration_ns': 100.0},
+            'reshaped': {'device_kernel_duration_ns': 100.0, 'config': {'shape': '1, 1, 32, 32'}},
+        }
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=0), [])
+        notes = {r['label']: r['baseline_note'] for r in results}
+        self.assertEqual(notes['new'], 'not in baseline')
+        self.assertEqual(notes['no_base_duration'], 'baseline has no duration')
+        self.assertEqual(notes['zero_base'], 'baseline has no duration')
+        self.assertEqual(notes['bool_base'], 'baseline has no duration')
+        self.assertEqual(notes['no_duration_now'], 'no duration in this run')
+        self.assertEqual(notes['reshaped'], 'configuration changed')
+        self.assertTrue(all(r['change_pct'] is None for r in results))
+
+    def test_equal_configs_in_different_notations_are_compared(self):
+        # a run with --shape records a tuple; a plain run records the CSV text
+        results = [self._result(config={'shape': (1, 1, 32, 32), 'dtype': 'bfloat16',
+                                        'memory_config': 'dram'})]
+        baseline = {'t': {'device_kernel_duration_ns': 100.0,
+                          'config': {'shape': '1, 1, 32, 32', 'dtype': 'bfloat16'}}}
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['t'])
+        self.assertAlmostEqual(results[0]['change_pct'], 10.0)
+
+    def test_only_cases_over_the_limit_are_listed(self):
+        results = [self._result('a', 104.0), self._result('b', 131.0), self._result('c', 50.0)]
+        baseline = {k: {'device_kernel_duration_ns': 100.0} for k in 'abc'}
+        self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['b'])
+        self.assertEqual(t.compare_with_baseline(results, baseline), [])
+
+    def test_parse_compare_args_leaves_other_arguments_alone(self):
+        baseline, limit, rest = t.parse_compare_args(
+            ['add', '--shape', '1,1,8,8', '--baseline', 'b.json', '--max-regression=7.5', '-q'])
+        self.assertEqual((baseline, limit), ('b.json', 7.5))
+        self.assertEqual(rest, ['add', '--shape', '1,1,8,8', '-q'])
+        # abbreviations of other options (--m for --memory-config) are not swallowed
+        self.assertEqual(t.parse_compare_args(['add', '--m', 'l1']), (None, None, ['add', '--m', 'l1']))
+
+
+# ---------------------------------------------------------------------------
+# Interrupting a run — the profiler's whole process tree must go away
+# ---------------------------------------------------------------------------
+
+@unittest.skipUnless(os.name == 'posix', "process groups are POSIX-only")
+class TestStopProfiler(unittest.TestCase):
+
+    def _group_alive(self, pgid):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def _spawn(self, script):
+        import subprocess
+        import time
+        process = subprocess.Popen(script, shell=True, start_new_session=True)
+        self.addCleanup(lambda: self._group_alive(process.pid) and os.killpg(process.pid, 9))
+        time.sleep(0.3)
+        self.assertTrue(self._group_alive(process.pid))
+        return process
+
+    def test_stops_the_shell_and_its_children(self):
+        process = self._spawn("sleep 60 & sleep 60")
+        t.stop_profiler(process, grace=2.0)
+        self.assertFalse(self._group_alive(process.pid))
+        self.assertIsNotNone(process.poll())
+
+    def test_kills_processes_that_ignore_polite_signals(self):
+        process = self._spawn("trap '' INT TERM; sleep 60 & sleep 60")
+        t.stop_profiler(process, grace=0.3)
+        self.assertFalse(self._group_alive(process.pid))
+
+    def test_already_finished_process_is_fine(self):
+        import subprocess
+        process = subprocess.Popen("true", shell=True, start_new_session=True)
+        process.wait()
+        t.stop_profiler(process, grace=0.3)  # must not raise
+
+    def test_sigterm_stops_the_profiler_and_still_writes_the_report(self):
+        """End to end: `kill <ttperf>` leaves no stray profiler behind."""
+        import json
+        import signal
+        import subprocess
+        import time
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            tool_dir = os.path.join(tmp, 'checkout', 'tools', 'tracy')
+            os.makedirs(tool_dir)
+            pid_file = os.path.join(tmp, 'pids')
+            tool = os.path.join(tool_dir, 'profile_this.py')
+            with open(tool, 'w') as f:
+                f.write(f"#!{sys.executable}\n"
+                        "import os, subprocess\n"
+                        "child = subprocess.Popen(['sleep', '60'])\n"
+                        f"with open({pid_file + '.tmp'!r}, 'w') as f:\n"
+                        "    f.write(f'{os.getpid()} {child.pid}')\n"
+                        f"os.rename({pid_file + '.tmp'!r}, {pid_file!r})\n"
+                        "child.wait()\n")
+            os.chmod(tool, 0o755)
+            report = os.path.join(tmp, 'report.json')
+            env = dict(os.environ, PYTHONPATH=repo, TT_METAL_HOME=os.path.join(tmp, 'checkout'),
+                       HOME=tmp)
+            proc = subprocess.Popen(
+                [sys.executable, '-m', 'ttperf.ttperf', '--quiet', '--no-split',
+                 'tests/x.py::test_thing', '--json', report],
+                cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                deadline = time.monotonic() + 20
+                while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(pid_file), "fake profiler never started")
+                with open(pid_file) as f:
+                    pids = [int(p) for p in f.read().split()]
+                proc.send_signal(signal.SIGTERM)
+                out, _ = proc.communicate(timeout=40)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM, out)
+
+            def running(pid):
+                try:
+                    with open(f'/proc/{pid}/stat') as f:
+                        return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+                except OSError:
+                    pass
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return False
+                return not os.path.isdir('/proc')
+
+            deadline = time.monotonic() + 5
+            while any(running(p) for p in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse([p for p in pids if running(p)], "profiler processes left behind")
+            with open(report) as f:
+                data = json.load(f)
+            self.assertFalse(data['ok'])
+            self.assertEqual(len(data['cases']), 1)

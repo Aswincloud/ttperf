@@ -12,12 +12,18 @@ Run from the repo root:
 import ast
 import json
 import os
+import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(REPO_ROOT, "ttperf", "data")
 TEST_FILE = os.path.join(DATA_DIR, "test_eltwise_operations.py")
 CONFIGS_FILE = os.path.join(DATA_DIR, "operation_configs.json")
 OUT_FILE = os.path.join(REPO_ROOT, "public", "ops.json")
+
+# Categories come from the CLI itself, so the grid groups operations exactly
+# the way `ttperf --list-ops` does.
+sys.path.insert(0, REPO_ROOT)
+from ttperf.ttperf import categorize_operation as categorize  # noqa: E402
 
 
 def extract_operations(test_file: str) -> list:
@@ -45,35 +51,6 @@ def extract_operations(test_file: str) -> list:
         for node in test_class.body
         if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
     })
-
-
-# Category rules copied verbatim from ttperf.print_supported_operations so the
-# grid groups operations the same way `ttperf --list-ops` does.
-TERNARY = {"where", "mac", "addcdiv", "addcmul", "lerp"}
-REDUCTION = {"max", "min", "mean", "sum", "prod", "var", "std", "cumsum", "cumprod"}
-COMPLEX = {"complex_tensor", "real", "imag", "angle", "conj", "polar", "complex_recip"}
-BINARY = {
-    "add", "subtract", "multiply", "divide", "gt", "lt", "eq", "ne", "ge", "le",
-    "logical_and", "logical_or", "logical_xor", "atan2", "hypot", "logaddexp",
-    "logaddexp2", "maximum", "minimum", "pow", "fmod", "remainder",
-    "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
-    "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
-    "addalpha", "subalpha", "isclose",
-}
-
-
-def categorize(op: str) -> str:
-    if op.endswith("_bw"):
-        return "Backward"
-    if op in TERNARY:
-        return "Ternary"
-    if op in REDUCTION:
-        return "Reduction"
-    if op in COMPLEX:
-        return "Complex"
-    if op in BINARY or op.endswith("_"):
-        return "Binary"
-    return "Unary"
 
 
 def op_config(name: str, configs: dict) -> dict:

@@ -50,21 +50,34 @@ pip install -e .
 
 ### Configuration
 
-ttperf automatically searches for your TT-Metal installation using a simple two-step process:
+ttperf automatically searches for your TT-Metal installation:
 
 ```bash
 # Option 1: Set PYTHONPATH to your tt-metal location
 export PYTHONPATH=/path/to/your/tt-metal
 ttperf add
 
-# Option 2: Run from within tt-metal directory (or any subdirectory)
+# Option 2: Set TT_METAL_HOME (the variable tt-metal's own setup uses)
+export TT_METAL_HOME=/path/to/your/tt-metal
+ttperf add
+
+# Option 3: Run from within tt-metal directory (or any subdirectory)
 cd /path/to/your/tt-metal
 ttperf relu
 ```
 
 **tt-metal Path Search Order:**
 1. `PYTHONPATH` environment variable (if specified)
-2. Current working directory (walks up directory tree to find tt-metal root)
+2. `TT_METAL_HOME` environment variable (if specified)
+3. Current working directory (walks up directory tree to find tt-metal root)
+
+The checkout is recognised by its `tools/tracy/profile_this.py`, so the
+directory does not have to be called `tt-metal`. If the profiler cannot be
+found, ttperf says where it looked and exits with status `1`.
+
+An operation name always means the operation: `ttperf log` profiles `log` even
+if the current directory contains a `log/` folder. Write `./log` to profile the
+path instead.
 
 ### Basic Usage
 
@@ -121,13 +134,17 @@ Options:
  --l1                  Use L1 memory
  --output-dir DIR      Copy generated CSV to this directory
  --json FILE           Also write the results as JSON to FILE (for CI/scripts)
+ --baseline FILE       Compare durations with an earlier --json report
+ --max-regression PCT  With --baseline: exit 1 if a case is more than PCT percent slower
  --no-split            Profile all parametrized cases in a single run
                        (default: each case is profiled individually)
 ```
 
 Exit codes: `0` when the profiled test passed (and for `--help`, `--version`,
-`--list-ops`), `1` when a test failed or no results could be read, `2` for an
-unknown option.
+`--list-ops`), `1` when a test failed, no results could be read, or a case
+exceeded `--max-regression`, `2` for an unknown or invalid option, `130` after
+Ctrl-C and `143` after SIGTERM. In both of those cases ttperf first stops the
+profiler and everything it started, so nothing is left holding the device.
 
 ### JSON report
 
@@ -157,6 +174,41 @@ ttperf --quiet add --json results/add.json
 ```
 
 Parametrized tests produce one entry per case; `ok` is true only if every case passed.
+
+### Comparing with a baseline
+
+`--baseline FILE` takes a report written by an earlier `--json` run and prints how
+each case moved. Add `--max-regression PCT` to turn that into a gate: ttperf
+exits with status `1` when any case is more than `PCT` percent slower.
+
+```bash
+# on main: record the reference
+ttperf --quiet add --json baseline.json
+
+# on a branch: fail if `add` got more than 5% slower
+ttperf --quiet add --json new.json --baseline baseline.json --max-regression 5
+```
+
+```
+============================================================
+BASELINE COMPARISON (baseline.json)
+============================================================
+TestEltwiseOperations::test_add
+    Baseline: 1234567.89 ns
+    Now:      1358024.68 ns
+    Change:   +10.00%  REGRESSION (limit +5%)
+============================================================
+```
+
+- Cases are matched by test name. A case is skipped (and says why) when it is not
+  in the baseline, either run has no duration, or the two runs used a different
+  shape, dtype, layout or memory config. Skipped cases never fail the gate.
+- Without `--max-regression` the comparison is informational, and a baseline file
+  that does not exist yet only produces a note. With it, a missing baseline is an error.
+- When `--json` is also given, each case gains `baseline_duration_ns`, `change_pct`
+  and `baseline_note`, the report gains a `baseline` block listing the regressions,
+  and `ok` is false if the gate failed.
+- Device timings vary from run to run; pick a limit above your hardware's noise.
 
 ## ⚙️ Config File
 

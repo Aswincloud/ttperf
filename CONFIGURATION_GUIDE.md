@@ -2,14 +2,15 @@
 
 ## TT-Metal Path Resolution
 
-ttperf needs to locate your TT-Metal installation to access profiling tools. It uses a simple two-step path resolution system.
+ttperf needs to locate your TT-Metal installation to access profiling tools. It checks a short list of places and recognises the checkout by its `tools/tracy/profile_this.py`, so the directory does not have to be named `tt-metal`.
 
 ### Automatic Path Detection
 
 ttperf searches for tt-metal in the following order:
 
 1. **PYTHONPATH environment variable**: If specified, uses path from PYTHONPATH
-2. **Current working directory**: Walks up the directory tree to find tt-metal root
+2. **TT_METAL_HOME environment variable**: The variable tt-metal's own setup uses
+3. **Current working directory**: Walks up the directory tree to find tt-metal root
 
 ### Configuration Methods
 
@@ -56,16 +57,15 @@ To verify ttperf can find your tt-metal installation:
 ttperf --debug add 2>&1 | grep "tt-metal"
 ```
 
-If tt-metal is not found, you'll see a helpful error message:
+If tt-metal is not found, ttperf stops (exit status 1) with a message like:
 
 ```
-⚠️  Warning: Tracy tool not found at /path/to/detected/tools/tracy/profile_this.py
+❌ Tracy tool not found at /detected/path/tools/tracy/profile_this.py
    Detected tt-metal path: /detected/path
-   Please ensure:
-   1. tt-metal is installed correctly, and
-   2. Either:
-      - Add tt-metal to PYTHONPATH: export PYTHONPATH=/path/to/tt-metal
-      - Run from within tt-metal directory: cd /path/to/tt-metal
+   Point ttperf at your tt-metal checkout with one of:
+      - export PYTHONPATH=/path/to/tt-metal
+      - export TT_METAL_HOME=/path/to/tt-metal
+      - cd /path/to/tt-metal   (any subdirectory works)
 ```
 
 ### Troubleshooting
@@ -75,8 +75,9 @@ If tt-metal is not found, you'll see a helpful error message:
 **Solutions**:
 1. Check if tt-metal exists at the expected location
 2. Option A: Set `PYTHONPATH` environment variable: `export PYTHONPATH=/path/to/tt-metal`
-3. Option B: Run ttperf from within tt-metal directory: `cd /path/to/tt-metal && ttperf add`
-4. Verify tracy tools exist: `ls /path/to/tt-metal/tools/tracy/profile_this.py`
+3. Option B: Set `TT_METAL_HOME`: `export TT_METAL_HOME=/path/to/tt-metal`
+4. Option C: Run ttperf from within tt-metal directory: `cd /path/to/tt-metal && ttperf add`
+5. Verify tracy tools exist: `ls /path/to/tt-metal/tools/tracy/profile_this.py`
 
 **Problem**: Different tt-metal location for different projects
 
