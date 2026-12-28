@@ -43,7 +43,7 @@ cd /path/to/your/tt-metal/tests
 ttperf relu
 
 cd /path/to/your/tt-metal/ttnn/ttnn/operations
-ttperf matmul
+ttperf multiply
 ```
 
 ttperf automatically walks up the directory tree to find the tt-metal root.
@@ -112,7 +112,7 @@ ttperf relu --l1
 
 # Example 3: Using explicit PYTHONPATH
 export PYTHONPATH=/opt/tenstorrent/tt-metal
-ttperf matmul --dram
+ttperf multiply --dram
 
 # Example 4: CI/CD pipeline
 PYTHONPATH=/workspace/tt-metal ttperf sigmoid --shape 2,2,32,32

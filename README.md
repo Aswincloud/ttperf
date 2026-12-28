@@ -23,7 +23,7 @@
 - **Performance Metrics**: Calculates total DEVICE KERNEL DURATION
 - **Simple CLI**: Easy-to-use command-line interface
 - **Flexible**: Supports named profiles and various test paths
-- **Operation-based Profiling**: Profile specific operations by name (e.g., `ttperf add`)
+- **Operation-based Profiling**: Profile specific operations by name (e.g., `ttperf add`), one or several per run
 - **Dynamic Configuration**: Customize tensor shape, dtype, and layout for operations
 - **Config File Support**: Set defaults via `~/.ttperf.yaml` or `./.ttperf.yaml`
 - **CI-friendly**: `--quiet` flag suppresses decorative output; `--verbose` enables debug logging
@@ -94,7 +94,10 @@ ttperf tests/test_ops.py::test_matmul
 # Profile specific operations by name
 ttperf add
 ttperf relu
-ttperf matmul
+ttperf multiply
+
+# Profile several operations in one go (each is measured on its own)
+ttperf add subtract multiply
 
 # Custom tensor configuration
 ttperf add --shape 1,1,32,32 --dtype bfloat16 --layout tile
@@ -117,7 +120,7 @@ ttperf --verbose add
 ## 📋 CLI Reference
 
 ```
-ttperf [OPTIONS] [PROFILE_NAME] [pytest] <test_path_or_operation>
+ttperf [OPTIONS] [PROFILE_NAME] [pytest] <test_path | operation...>
 
 Options:
  --version Show version information
@@ -141,8 +144,10 @@ Options:
 ```
 
 Exit codes: `0` when the profiled test passed (and for `--help`, `--version`,
-`--list-ops`), `1` when a test failed, no results could be read, or a case
-exceeded `--max-regression`, `2` for an unknown or invalid option, `130` after
+`--list-ops`), `1` when a test failed, the operation or test path does not
+exist, no results could be read, or a case exceeded `--max-regression`, `2` for
+an unknown or invalid option or a combination of targets that cannot be
+profiled together (two test paths, a path plus operation names), `130` after
 Ctrl-C and `143` after SIGTERM. In both of those cases ttperf first stops the
 profiler and everything it started, so nothing is left holding the device.
 
@@ -173,7 +178,8 @@ ttperf --quiet add --json results/add.json
 }
 ```
 
-Parametrized tests produce one entry per case; `ok` is true only if every case passed.
+Parametrized tests produce one entry per case, and so does a run over several
+operations (`ttperf add relu --json ops.json`); `ok` is true only if every case passed.
 
 ### Comparing with a baseline
 
@@ -278,6 +284,24 @@ ttperf sum
 ttperf add_bw
 ttperf relu_bw
 ```
+
+Several operation names can be given at once. Each one is profiled in its own
+run, exactly as if it had been started separately (profile names `test_add`,
+`test_relu`, ... or `<PROFILE_NAME>_add`, ... when a name is given), followed by
+one summary. Config flags apply to all of them, and the exit status is `1` if
+any of them failed:
+
+```bash
+ttperf add subtract multiply
+ttperf nightly add relu --l1 --json nightly.json --baseline last.json --max-regression 5
+```
+
+A report written this way works as a `--baseline` for single-operation runs and
+the other way round, because cases are matched by test name.
+
+A misspelt operation (`ttperf sigmod`) or a test path that does not exist is
+reported straight away, with the closest operation names, before the profiler
+is started.
 
 ### Dynamic Configuration
 ```bash

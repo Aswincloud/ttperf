@@ -1116,6 +1116,8 @@ class TestMainWithFakeProfiler(unittest.TestCase):
             patch.object(sys, 'argv', ['ttperf'] + argv),
             patch.object(t, 'load_config_file', return_value={}),
             patch.object(t, 'profile_one', side_effect=lambda *a, **k: next(outputs)),
+            # The tests name placeholder paths (tests/x.py) that do not exist.
+            patch.object(t, 'missing_test_path', return_value=None),
             patch('builtins.print'),
         ]
         if cases is not None:
@@ -1406,6 +1408,9 @@ class TestStopProfiler(unittest.TestCase):
                         f"os.rename({pid_file + '.tmp'!r}, {pid_file!r})\n"
                         "child.wait()\n")
             os.chmod(tool, 0o755)
+            os.makedirs(os.path.join(tmp, 'tests'))
+            with open(os.path.join(tmp, 'tests', 'x.py'), 'w') as f:
+                f.write("def test_thing():\n    pass\n")
             report = os.path.join(tmp, 'report.json')
             env = dict(os.environ, PYTHONPATH=repo, TT_METAL_HOME=os.path.join(tmp, 'checkout'),
                        HOME=tmp)
@@ -1447,3 +1452,207 @@ class TestStopProfiler(unittest.TestCase):
                 data = json.load(f)
             self.assertFalse(data['ok'])
             self.assertEqual(len(data['cases']), 1)
+
+
+# ---------------------------------------------------------------------------
+# Several operations in one run, mistyped targets, interrupts while collecting
+# ---------------------------------------------------------------------------
+
+class TestTargetParsing(unittest.TestCase):
+
+    def _cli(self, argv):
+        """Run parse_cli; return (options or None, exit code or None, printed text)."""
+        opts, code = None, None
+        with patch.object(t, 'load_config_file', return_value={}), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch('builtins.print') as mock_print:
+            try:
+                opts = t.parse_cli(argv)
+            except SystemExit as e:
+                code = e.code
+            self.env = {k: v for k, v in os.environ.items() if k.startswith('TTPERF_CUSTOM_')}
+        printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+        return opts, code, printed
+
+    def test_single_operation_is_unchanged(self):
+        opts, code, _ = self._cli(['add'])
+        self.assertIsNone(code)
+        self.assertIsNone(opts['operation_cases'])
+        self.assertEqual(opts['name'], 'test_add')
+        self.assertTrue(opts['test_cmd'].endswith('::TestEltwiseOperations::test_add'))
+
+    def test_several_operations_become_one_case_each(self):
+        opts, code, printed = self._cli(['add', 'RELU', 'add'])
+        self.assertIsNone(code)
+        cases = opts['operation_cases']
+        self.assertEqual([c['label'] for c in cases],
+                         ['TestEltwiseOperations::test_add', 'TestEltwiseOperations::test_relu'])
+        # Same profile names and labels as two separate single-operation runs.
+        self.assertEqual([c['name'] for c in cases], ['test_add', 'test_relu'])
+        self.assertTrue(cases[1]['cmd'].endswith('::TestEltwiseOperations::test_relu'))
+        self.assertIn('test_add, test_relu', printed)
+
+    def test_profile_name_prefixes_each_operation(self):
+        opts, _, _ = self._cli(['nightly', 'add', 'relu'])
+        self.assertEqual(opts['name'], 'nightly')
+        self.assertEqual([c['name'] for c in opts['operation_cases']],
+                         ['nightly_add', 'nightly_relu'])
+
+    def test_custom_config_is_recorded_per_operation(self):
+        opts, _, _ = self._cli(['add', 'bitwise_and', '--dtype', 'fp32', '--l1', '-q'])
+        add, bitwise = opts['operation_cases']
+        self.assertEqual(add['config']['dtype'], 'float32')
+        self.assertEqual(add['config']['memory_config'], 'l1')
+        # bitwise tests always run as int32; the requested dtype stays for add
+        self.assertEqual(bitwise['config']['dtype'], 'int32')
+        self.assertEqual(self.env.get('TTPERF_CUSTOM_DTYPE'), 'float32')
+
+    def test_operation_mixed_with_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'test_mine.py')
+            open(path, 'w').close()
+            opts, code, printed = self._cli(['add', path])
+        self.assertEqual(code, 2)
+        self.assertIn('Cannot mix', printed)
+
+    def test_two_paths_are_refused(self):
+        _, code, printed = self._cli(['a.py', 'b.py'])
+        self.assertEqual(code, 2)
+        self.assertIn('Only one test path', printed)
+
+    def test_two_stray_words_are_refused(self):
+        _, code, printed = self._cli(['nightly', 'ad', 'relu'])
+        self.assertEqual(code, 2)
+        self.assertIn('Unexpected arguments: nightly ad', printed)
+        self.assertIn('add', printed)
+
+    def test_mistyped_operation_gets_a_suggestion_not_the_help_text(self):
+        _, code, printed = self._cli(['sigmod'])
+        self.assertEqual(code, 1)
+        self.assertIn("'sigmod' is not a supported operation", printed)
+        self.assertIn('Did you mean: sigmoid', printed)
+        self.assertNotIn('Usage:', printed)
+
+    def test_unrecognisable_word_has_no_suggestion(self):
+        _, code, printed = self._cli(['zzzzqq'])
+        self.assertEqual(code, 1)
+        self.assertNotIn('Did you mean', printed)
+        self.assertIn('--list-ops', printed)
+
+    def test_directory_with_trailing_slash_names_the_profile(self):
+        self.assertEqual(t.generate_profile_name('tests/unit/'), 'unit')
+
+
+class TestMissingTestPath(unittest.TestCase):
+
+    def test_existing_file_and_node_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'test_a.py')
+            open(path, 'w').close()
+            self.assertIsNone(t.missing_test_path(path))
+            self.assertIsNone(t.missing_test_path(path + '::test_x[1]'))
+            self.assertIsNone(t.missing_test_path(tmp))
+
+    def test_missing_file_is_reported_without_the_node_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'nope.py')
+            self.assertEqual(t.missing_test_path(path + '::test_x'), path)
+
+    def test_path_relative_to_tt_metal_root_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'tests'))
+            open(os.path.join(tmp, 'tests', 'test_a.py'), 'w').close()
+            with patch.object(t, 'find_tt_metal_path', return_value=tmp):
+                self.assertIsNone(t.missing_test_path('tests/test_a.py::test_x'))
+                self.assertEqual(t.missing_test_path('tests/test_b.py'), 'tests/test_b.py')
+
+
+class TestMainTargets(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.json_path = os.path.join(self.tmp.name, 'report.json')
+
+    def _main(self, argv, **patches):
+        import json
+        active = [
+            patch.object(sys, 'argv', ['ttperf'] + argv),
+            patch.object(t, 'load_config_file', return_value={}),
+            patch('builtins.print'),
+        ] + [patch.object(t, key, **value) for key, value in patches.items()]
+        code = 0
+        mocks = [p.start() for p in active]
+        try:
+            t.main()
+        except SystemExit as e:
+            code = e.code
+        finally:
+            for p in reversed(active):
+                p.stop()
+        report = None
+        if os.path.exists(self.json_path):
+            with open(self.json_path) as f:
+                report = json.load(f)
+        return code, report, mocks[3:]
+
+    def _output(self, name, duration, outcome='passed'):
+        path = os.path.join(self.tmp.name, f'{name}.csv')
+        with open(path, 'w') as f:
+            f.write(f"DEVICE KERNEL DURATION [ns],OUTPUT_0_DATATYPE\n{duration},BFLOAT16\n")
+        return f"==== 1 {outcome} in 1.00s ====\nOPs csv generated at: {path}\n"
+
+    def test_missing_path_fails_before_the_profiler_starts(self):
+        missing = os.path.join(self.tmp.name, 'nope.py')
+        code, report, (profile_one, enumerate_cases) = self._main(
+            [missing, '--json', self.json_path],
+            profile_one={'return_value': ''}, enumerate_test_cases={'return_value': []})
+        self.assertEqual(code, 1)
+        profile_one.assert_not_called()
+        enumerate_cases.assert_not_called()
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['cases'], [])
+
+    def test_several_operations_are_all_profiled_and_reported(self):
+        outputs = iter([self._output('add', 100.0), self._output('relu', 200.0, 'failed')])
+        code, report, (profile_one,) = self._main(
+            ['add', 'relu', '--json', self.json_path],
+            profile_one={'side_effect': lambda *a, **k: next(outputs)})
+        self.assertEqual(code, 1)  # relu failed
+        self.assertEqual([c.args[0] for c in profile_one.call_args_list], ['test_add', 'test_relu'])
+        self.assertEqual(
+            [(c['test'], c['status'], c['device_kernel_duration_ns']) for c in report['cases']],
+            [('TestEltwiseOperations::test_add', 'PASSED', 100.0),
+             ('TestEltwiseOperations::test_relu', 'FAILED', 200.0)])
+
+    def test_multi_operation_report_works_as_baseline_for_a_single_run(self):
+        outputs = iter([self._output('add', 100.0), self._output('relu', 200.0)])
+        code, _, _ = self._main(['add', 'relu', '--json', self.json_path],
+                                profile_one={'side_effect': lambda *a, **k: next(outputs)})
+        self.assertEqual(code, 0)
+        baseline = self.json_path
+        self.json_path = os.path.join(self.tmp.name, 'new.json')
+        code, report, _ = self._main(
+            ['relu', '--json', self.json_path, '--baseline', baseline, '--max-regression', '5'],
+            profile_one={'return_value': self._output('relu2', 300.0)})
+        self.assertEqual(code, 1)
+        self.assertEqual(report['baseline']['regressions'], ['TestEltwiseOperations::test_relu'])
+        self.assertAlmostEqual(report['cases'][0]['change_pct'], 50.0)
+
+    def test_ctrl_c_while_collecting_exits_130_without_a_traceback(self):
+        path = os.path.join(self.tmp.name, 'test_a.py')
+        open(path, 'w').close()
+        code, _, (profile_one, _) = self._main(
+            [path], profile_one={'return_value': ''},
+            enumerate_test_cases={'side_effect': KeyboardInterrupt})
+        self.assertEqual(code, 130)
+        profile_one.assert_not_called()
+
+    def test_interrupted_operation_is_still_in_the_report(self):
+        code, report, _ = self._main(
+            ['add', 'relu', '--json', self.json_path],
+            profile_one={'side_effect': SystemExit(143)})
+        self.assertEqual(code, 143)
+        self.assertFalse(report['ok'])
+        self.assertEqual([(c['test'], c['status']) for c in report['cases']],
+                         [('TestEltwiseOperations::test_add', 'unknown')])
