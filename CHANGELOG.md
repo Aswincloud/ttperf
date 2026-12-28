@@ -11,12 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--json FILE` writes a machine-readable report (status, device kernel duration, CSV path and config per case), also when the run fails
 - `--baseline FILE` compares each case's device kernel duration with an earlier `--json` report; `--max-regression PCT` exits with status 1 when a case is more than PCT percent slower, so a CI job can gate on performance
 - `TT_METAL_HOME` is honoured when locating tt-metal (after `PYTHONPATH`, before the current directory)
+- Several operations can be profiled in one run (`ttperf add relu sqrt`): each is measured in its own profiler run under the same profile name and report label as a single-operation run, so `--json` reports and `--baseline` comparisons line up either way
+- A misspelt operation name gets a "did you mean" hint with the closest operation names instead of the full help text
 
 ### Security
 - Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- `ttperf add relu` silently profiled only the last operation, and `ttperf a.py b.py` only the last path; several operations are now all profiled, and combinations that cannot be profiled together (two test paths, a path plus operation names, more than one profile name) are refused with exit status 2
+- A test path that does not exist is reported immediately (exit status 1, `--json` report with `ok: false`) instead of starting the profiler and failing later with "CSV path not found" and a dump of its output
+- Ctrl-C while test cases are being collected, or between profiler runs, ends with "Aborted" and exit status 130 instead of a Python traceback; SIGTERM during collection is handled the same way as during profiling
+- When a per-case run is interrupted, the case that was being profiled is included in the `--json` report (status `unknown`) rather than left out
+- The auto-generated profile name for a directory written with a trailing slash (`ttperf tests/unit/`) is the directory name (`unit`), not the placeholder `profile`
+- README, configuration guide and `--help` no longer advertise `ttperf matmul`, which is not one of the bundled operations
 - Profiling a directory (`ttperf tests/ttnn/unit_tests/`) with per-case splitting built invalid test ids (`dir::test_x[1]`), so every case failed with "no CSV", and same-named tests from different files were merged; each case is now addressed by its own file and labelled `file.py::test_x[1]`
 - Per-case profile names are always distinct, also when two tests share a parameter id
 - Interrupting a run (Ctrl-C) or terminating ttperf (`kill`, a CI timeout) now stops the whole profiler process tree — shell, `profile_this.py`, pytest and the capture tool — instead of only the wrapping shell, so no stray process keeps the device busy; on SIGTERM the `--json` report is still written and the exit status is 143

@@ -365,7 +365,7 @@ def load_config_file() -> dict:
 def print_help(quiet: bool = False) -> None:
     print("""ttperf - TT-Metal Performance Profiler
 
-Usage: ttperf [OPTIONS] [PROFILE_NAME] [pytest] <test_path_or_operation>
+Usage: ttperf [OPTIONS] [PROFILE_NAME] [pytest] <test_path | operation...>
 
 Examples:
   ttperf test_performance.py                    # Auto-generated profile: test_performance
@@ -373,6 +373,7 @@ Examples:
   ttperf tests/test_ops.py::test_matmul         # Auto-generated profile: test_matmul
   ttperf add                                    # Profile specific operation: add
   ttperf my_profile add                         # Custom profile name for operation
+  ttperf add subtract multiply                  # Several operations, one after the other
   ttperf add --shape 1,1,32,32 --dtype bf16 --layout tile
   ttperf relu --dtype fp32 --layout rm
   ttperf add --dram
@@ -403,7 +404,8 @@ Options:
 Arguments:
   PROFILE_NAME            Optional name for the profiling session
   test_path               Path to test file or specific test method
-  operation               Operation name to profile (e.g., add, relu, matmul)
+  operation               Operation name to profile (e.g., add, relu, sqrt);
+                          several can be given: ttperf add relu sqrt
 
 Config File:
   ttperf reads defaults from ~/.ttperf.yaml or ./.ttperf.yaml (local takes priority).
@@ -496,11 +498,46 @@ def generate_profile_name(test_cmd: str) -> str:
     if test_cmd.endswith(".py"):
         filename = os.path.splitext(os.path.basename(test_cmd))[0]
         return filename
-    return os.path.basename(test_cmd) or "profile"
+    # A directory is often written with a trailing slash (tests/unit/).
+    return os.path.basename(test_cmd.rstrip("/" + os.sep)) or "profile"
+
+
+def suggest_operations(word: str, limit: int = 3) -> List[str]:
+    """Operation names that look like ``word`` (for "did you mean" hints)."""
+    import difflib
+    return difflib.get_close_matches(word.lower(), sorted(get_operation_test_mapping()), n=limit, cutoff=0.6)
+
+
+def missing_test_path(test_cmd: str) -> Optional[str]:
+    """Return the file/directory part of ``test_cmd`` when it does not exist.
+
+    The profiler takes a while to start and, on a real machine, grabs the
+    device; a mistyped path should be reported before any of that happens.
+    The path is looked up from the current directory and from the tt-metal
+    root, so nothing that pytest could resolve is rejected.
+    """
+    path = test_cmd.split('::', 1)[0]
+    if not path or os.path.exists(path):
+        return None
+    if not os.path.isabs(path) and os.path.exists(os.path.join(find_tt_metal_path(), path)):
+        return None
+    return path
 
 
 def parse_args(argv: List[str]) -> Tuple:
-    """Parse CLI arguments, applying config file defaults first."""
+    """Parse CLI arguments; see parse_cli. Returns the options as a tuple."""
+    o = parse_cli(argv)
+    return (o['name'], o['test_cmd'], o['debug'], o['custom_config'], o['quiet'],
+            o['output_dir'], o['no_split'], o['json_path'])
+
+
+def parse_cli(argv: List[str]) -> dict:
+    """Parse CLI arguments, applying config file defaults first.
+
+    Returns a dict of options. ``operation_cases`` is set when several
+    operation names were given (``ttperf add relu``): one case per operation,
+    each with its own profile name, to be profiled one after the other.
+    """
     # Load config file defaults
     file_config = load_config_file()
 
@@ -543,6 +580,9 @@ def parse_args(argv: List[str]) -> Tuple:
     test_cmd = None
     custom_config = None
     operation_name = None
+    operations: List[str] = []   # operation names, in the order given
+    test_paths: List[str] = []   # test files / directories / node ids
+    names: List[str] = []        # anything else: the profile name
 
     unknown_flags = [arg for arg in remaining if arg.startswith('-') and not os.path.exists(arg)]
     if unknown_flags:
@@ -557,7 +597,7 @@ def parse_args(argv: List[str]) -> Tuple:
         # (./log, tests/log, log.py) is still treated as a test path.
         is_bare_word = "/" not in arg and os.sep not in arg
         if arg.endswith(".py") or "::" in arg:
-            test_cmd = arg
+            test_paths.append(arg)
         elif arg.lower() == "pytest" and not os.path.exists(arg):
             continue
         elif is_bare_word and is_operation_name(arg):
@@ -565,19 +605,58 @@ def parse_args(argv: List[str]) -> Tuple:
                 print(f"Note: '{arg}' is also a path in this directory; profiling the "
                       f"operation. Use ./{arg} to profile the path instead.")
             # Operation names are lower-case; accept any casing on the CLI.
-            operation_name = arg.lower()
-            test_method = get_test_method_for_operation(operation_name)
-            test_file_path = get_test_file_path()
-            test_cmd = f"{test_file_path}::TestEltwiseOperations::{test_method}"
+            if arg.lower() not in operations:
+                operations.append(arg.lower())
         elif os.path.exists(arg):
-            test_cmd = arg
+            test_paths.append(arg)
         else:
-            name = arg
+            names.append(arg)
 
-    if not test_cmd:
-        print("❌ Test file/path or operation name not found in arguments.")
-        print_help()
+    if not operations and not test_paths:
+        if names:
+            # A lone unknown word is almost always a mistyped operation or
+            # path; say so instead of printing the whole help text.
+            word = names[-1]
+            print(f"❌ '{word}' is not a supported operation or an existing test path.")
+            similar = suggest_operations(word)
+            if similar:
+                print(f"   Did you mean: {', '.join(similar)}?")
+            print("   Run 'ttperf --list-ops' to see every operation, or 'ttperf --help' for usage.")
+        else:
+            print("❌ Test file/path or operation name not found in arguments.")
+            print_help()
         sys.exit(1)
+
+    # Every target given is profiled or the run is refused; none is dropped
+    # silently (earlier, `ttperf add relu` profiled only relu).
+    if len(test_paths) > 1 or (test_paths and operations) or len(names) > 1:
+        if len(names) > 1:
+            print(f"❌ Unexpected arguments: {' '.join(names)}")
+            print("   Only one profile name can be given; the other words are not "
+                  "supported operations or existing test paths.")
+            for word in names:
+                similar = suggest_operations(word)
+                if similar:
+                    print(f"   '{word}': did you mean {', '.join(similar)}?")
+        elif test_paths and operations:
+            print(f"❌ Cannot mix operation names ({', '.join(operations)}) with a test path "
+                  f"({', '.join(test_paths)}) in one run.")
+            print(f"   To profile a path named like an operation, write it as ./{operations[0]}. "
+                  "A profile name cannot be an operation name.")
+        else:
+            print(f"❌ Only one test path can be profiled per run (got: {', '.join(test_paths)}).")
+            print("   Pass their common directory instead, or run ttperf once per path.")
+        sys.exit(2)
+
+    if names:
+        name = names[0]
+    if operations:
+        operation_name = operations[0]
+        test_file_path = get_test_file_path()
+        test_cmd = (f"{test_file_path}::TestEltwiseOperations::"
+                    f"{get_test_method_for_operation(operation_name)}")
+    else:
+        test_cmd = test_paths[0]
 
     # Only treat config as "custom" when the user actually passed a config flag
     # on the command line. We can't rely on parsed args because --memory-config
@@ -606,7 +685,11 @@ def parse_args(argv: List[str]) -> Tuple:
             layout = validate_layout(args.layout) if args.layout else "tile"
             memory_config = validate_memory_config(args.memory_config) if args.memory_config else "dram"
 
-            if operation_name and operation_name.startswith('bitwise_'):
+            # Bitwise operations only exist for integers. In a run that mixes
+            # them with other operations the requested dtype is kept; the
+            # bundled bitwise tests pick int32 themselves.
+            all_bitwise = bool(operations) and all(op.startswith('bitwise_') for op in operations)
+            if all_bitwise:
                 dtype = 'int32'
 
             custom_config = {
@@ -616,12 +699,37 @@ def parse_args(argv: List[str]) -> Tuple:
                 'memory_config': memory_config
             }
 
-            set_test_configuration(shape, dtype, layout, memory_config, operation_name, quiet=args.quiet)
+            set_test_configuration(shape, dtype, layout, memory_config,
+                                   operation_name if all_bitwise else None, quiet=args.quiet)
         else:
             if not args.quiet:
                 print("Warning: Custom configuration options only work with operation names, not test files.")
 
-    if not name:
+    operation_cases = None
+    if len(operations) > 1:
+        # One case per operation. Labels and profile names are the ones a
+        # single-operation run uses, so reports stay comparable (--baseline).
+        operation_cases = []
+        for op in operations:
+            method = get_test_method_for_operation(op)
+            case = {
+                'cmd': f"{test_file_path}::TestEltwiseOperations::{method}",
+                'label': f"TestEltwiseOperations::{method}",
+                'name': f"{name}_{op}" if name else method,
+            }
+            if custom_config:
+                # What the report records for this case. The bundled bitwise
+                # tests always run with int32, whatever dtype was requested.
+                case['config'] = dict(custom_config)
+                if op.startswith('bitwise_'):
+                    case['config']['dtype'] = 'int32'
+            operation_cases.append(case)
+        if not name:
+            name = "ops"
+            if not args.quiet:
+                print("Auto-generated profile names: "
+                      + ", ".join(case['name'] for case in operation_cases))
+    elif not name:
         name = generate_profile_name(test_cmd)
         if not args.quiet:
             print(f"Auto-generated profile name: {name}")
@@ -630,7 +738,17 @@ def parse_args(argv: List[str]) -> Tuple:
 
     json_path = os.path.expanduser(str(args.json_path)) if args.json_path else None
 
-    return name, test_cmd, args.debug, custom_config, args.quiet, output_dir, args.no_split, json_path
+    return {
+        'name': name,
+        'test_cmd': test_cmd,
+        'debug': args.debug,
+        'custom_config': custom_config,
+        'quiet': args.quiet,
+        'output_dir': output_dir,
+        'no_split': args.no_split,
+        'json_path': json_path,
+        'operation_cases': operation_cases,
+    }
 
 
 TRACY_TOOL_RELPATH = os.path.join("tools", "tracy", "profile_this.py")
@@ -1414,21 +1532,24 @@ def run_per_case(name, cases, debug, quiet, output_dir,
     """Profile each test case individually and print a per-case summary.
 
     Returns True only if every case passed. Outcomes are appended to
-    ``results`` as each case finishes.
+    ``results`` as each case finishes. A case may carry its own profile
+    ``name`` and, for operation runs with config flags, the ``config`` to
+    record (as a single-operation run does) instead of the one in the CSV.
     """
     if not quiet:
         print(f"Found {len(cases)} test cases — profiling each individually.\n")
 
     if results is None:
         results = []
-    case_names = case_profile_names(name, cases)
+    case_names = [case.get('name') or generated
+                  for case, generated in zip(cases, case_profile_names(name, cases))]
     for i, case in enumerate(cases, 1):
         case_name = case_names[i - 1]
         if not quiet:
             print(f"[{i}/{len(cases)}] {case['label']}")
 
-        full_output = profile_one(case_name, case['cmd'], debug)
-
+        # Recorded before the run, so a case that is interrupted (Ctrl-C,
+        # SIGTERM) still appears in the JSON report, as 'unknown'.
         entry: dict = {
             'label': case['label'],
             'status': 'unknown',
@@ -1436,13 +1557,17 @@ def run_per_case(name, cases, debug, quiet, output_dir,
             'csv_path': None,
             'config': {},
         }
+        results.append(entry)
+
+        full_output = profile_one(case_name, case['cmd'], debug)
+
         csv_path = find_csv_path(full_output)
         if csv_path:
             entry['csv_path'] = csv_path
             entry['duration'] = safe_device_kernel_duration(csv_path)
             info = extract_test_config_and_status(full_output, csv_path)
             entry['status'] = info['status']
-            entry['config'] = info['config']
+            entry['config'] = case.get('config') or info['config']
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
                 dest = os.path.join(output_dir, os.path.basename(csv_path))
@@ -1451,8 +1576,6 @@ def run_per_case(name, cases, debug, quiet, output_dir,
         else:
             entry['status'] = 'ERROR (no CSV)'
             logger.debug("No CSV produced for case %s", case['label'])
-
-        results.append(entry)
 
     print_per_case_summary(results, quiet=quiet)
 
@@ -1465,7 +1588,11 @@ def main() -> None:
         sys.exit(0)
 
     baseline_path, max_regression, argv = parse_compare_args(sys.argv[1:])
-    name, test_cmd, debug, custom_config, quiet, output_dir, no_split, json_path = parse_args(argv)
+    opts = parse_cli(argv)
+    name, test_cmd, debug = opts['name'], opts['test_cmd'], opts['debug']
+    custom_config, quiet, output_dir = opts['custom_config'], opts['quiet'], opts['output_dir']
+    no_split, json_path = opts['no_split'], opts['json_path']
+    operation_cases = opts['operation_cases']
 
     # Read the baseline before profiling: a bad file should fail in a second,
     # not after the run, and `--baseline X --json X` must see the old X.
@@ -1487,12 +1614,6 @@ def main() -> None:
     # there's nothing to split — profile them directly.
     is_operation = "test_eltwise_operations.py" in test_cmd
 
-    cases = [{'cmd': test_cmd, 'label': test_cmd}]
-    if not no_split and not is_operation:
-        if not quiet:
-            print("Collecting test cases...")
-        cases = enumerate_test_cases(test_cmd, quiet=quiet)
-
     # A plain SIGTERM (CI timeout, `kill`) would end ttperf on the spot and
     # leave the profiler running. Turn it into a normal exit instead, so the
     # profiler is stopped and the JSON report is still written.
@@ -1504,7 +1625,23 @@ def main() -> None:
 
     results: List[dict] = []
     comparison: Optional[dict] = None
+    cases = [{'cmd': test_cmd, 'label': test_cmd}]
     try:
+        # A mistyped path is reported now, before the profiler is started
+        # (inside the try, so --json still gets a report saying ok: false).
+        missing = None if is_operation else missing_test_path(test_cmd)
+        if missing:
+            print(f"❌ Test path not found: {missing}")
+            print("   Check the spelling, or run 'ttperf --list-ops' if you meant an operation name.")
+            sys.exit(1)
+
+        if operation_cases:
+            cases = operation_cases
+        elif not no_split and not is_operation:
+            if not quiet:
+                print("Collecting test cases...")
+            cases = enumerate_test_cases(test_cmd, quiet=quiet)
+
         if len(cases) <= 1:
             ok = run_single(name, cases[0]['cmd'], debug, custom_config, quiet, output_dir, results)
         else:
@@ -1521,6 +1658,11 @@ def main() -> None:
                 ok = False
     except SystemExit:
         raise
+    except KeyboardInterrupt:
+        # Ctrl-C outside a profiler run: while collecting test cases (the
+        # collection process is stopped by subprocess.run) or reading a CSV.
+        print("\n❌ Aborted.")
+        sys.exit(130)
     except Exception as e:
         logger.debug("Exception during result processing", exc_info=True)
         print(f"\n❌ Error processing results: {e}")
