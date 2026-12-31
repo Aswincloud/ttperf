@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bundled operations no longer need scipy to be installed (only `i1` uses it, for its reference result); before, a missing scipy failed every operation at import
 - `--list-ops` and the website list `bitwise_left_shift`, `bitwise_right_shift`, `assign`, `round_binary` and `clip_binary` as binary and `logical_not_` as unary
 - A profiler CSV with no device kernel durations (no rows, or the column empty in every row) was reported as `0.00 ns`, which reads like a measurement; it is now shown as `n/a` (`null` in the `--json` report) with a note that the device profiler was probably not active
+- With `--max-regression`, a run in which no case could be compared with the baseline no longer ends with "No case is slower than the baseline"; it says that the limit was not checked (the exit status is unchanged)
 - `--memory-config L1` (upper case) is accepted, like the same value in the config file
 - `ttperf add relu` silently profiled only the last operation, and `ttperf a.py b.py` only the last path; several operations are now all profiled, and combinations that cannot be profiled together (two test paths, a path plus operation names, more than one profile name) are refused with exit status 2
 - A test path that does not exist is reported immediately (exit status 1, `--json` report with `ok: false`) instead of starting the profiler and failing later with "CSV path not found" and a dump of its output

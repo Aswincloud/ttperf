@@ -1543,6 +1543,11 @@ def print_baseline_comparison(results: List[dict], baseline_path: str,
     if max_regression is not None:
         if regressions:
             print(f"❌ {len(regressions)} case(s) slower than the baseline by more than {max_regression:g}%.")
+        elif not any(r.get('change_pct') is not None for r in results):
+            # Nothing was comparable (see the notes above): do not let that
+            # read as "no regression".
+            print(f"⚠️  No case could be compared with the baseline, so the "
+                  f"{max_regression:g}% limit was not checked.")
         else:
             print(f"No case is slower than the baseline by more than {max_regression:g}%.")
 

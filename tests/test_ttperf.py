@@ -1384,6 +1384,20 @@ class TestCompareWithBaseline(unittest.TestCase):
         self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['t'])
         self.assertAlmostEqual(results[0]['change_pct'], 10.0)
 
+    def test_a_gate_that_compared_nothing_says_so(self):
+        def printed(results):
+            regressions = t.compare_with_baseline(results, {'t': {'device_kernel_duration_ns': 100.0}}, 5.0)
+            with patch('builtins.print') as out:
+                t.print_baseline_comparison(results, 'base.json', 5.0, regressions)
+            return "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+
+        nothing = printed([self._result(duration=None)])
+        self.assertIn("was not checked", nothing)
+        self.assertNotIn("No case is slower", nothing)
+        compared = printed([self._result(duration=101.0)])
+        self.assertIn("No case is slower", compared)
+        self.assertNotIn("was not checked", compared)
+
     def test_only_cases_over_the_limit_are_listed(self):
         results = [self._result('a', 104.0), self._result('b', 131.0), self._result('c', 50.0)]
         baseline = {k: {'device_kernel_duration_ns': 100.0} for k in 'abc'}
