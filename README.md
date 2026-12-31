@@ -181,6 +181,11 @@ ttperf --quiet add --json results/add.json
 Parametrized tests produce one entry per case, and so does a run over several
 operations (`ttperf add relu --json ops.json`); `ok` is true only if every case passed.
 
+A case that did not pass also has a `failure` list: the lines of the test output
+that say why (the same ones printed under the summary), e.g.
+`"failure": ["E   assert 2 == 3", "FAILED tests/test_x.py::test_y - assert 2 == 3"]`.
+It is empty when the output gave no reason.
+
 ### Comparing with a baseline
 
 `--baseline FILE` takes a report written by an earlier `--json` run and prints how
@@ -303,6 +308,17 @@ A misspelt operation (`ttperf sigmod`) or a test path that does not exist is
 reported straight away, with the closest operation names, before the profiler
 is started.
 
+A test path may be written relative to the tt-metal root from any directory
+(`ttperf tests/ttnn/unit_tests/test_x.py` with `TT_METAL_HOME` set).
+
+If the profiler CSV holds no device kernel durations at all, the total is shown
+as `n/a` (and `null` in the JSON report) rather than `0.00 ns`, with a note: it
+usually means the device profiler was not active for that run.
+
+When a case does not pass, the summary is followed by the lines of the test
+output that say why (pytest's `E ...` lines and its short summary); `--debug`
+shows the whole output.
+
 ### Dynamic Configuration
 ```bash
 ttperf add --shape 1,1,32,32
@@ -361,13 +377,19 @@ The tool extracts the following key metrics:
 
 ### Shape Configuration
 - **Format**: Comma-separated integers (e.g., `1,1,32,32`)
-- **Default**: `1,1,32,32`
+- **Default**: `1,1,32,32` (`glu`, `reglu`, `geglu` and `swiglu` split the last
+  dimension in two and default to `1,1,32,64`)
 - **Example**: `--shape 2,3,64,128`
 
 ### Data Type Configuration
 - **Valid Options**: `bfloat16` (or `bf16`), `float32` (or `fp32`/`f32`), `int32` (or `i32`)
 - **Default**: `bfloat16`
 - **Example**: `--dtype float32`
+- Some operations exist for one data type only and always run with it: the
+  `bitwise_*` operations use `int32`; the complex ones (`complex_tensor`,
+  `real`, `imag`, `angle`, `conj`, `polar`, `complex_recip`) and `i0_bw` use
+  `float32`. The summary and the `--json` report show the data type and shape
+  the test really ran with.
 
 ### Layout Configuration
 - **Valid Options**: `tile`, `row_major` (or `rm`)

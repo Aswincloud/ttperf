@@ -1075,43 +1075,43 @@
     },
     "complex_tensor": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "real": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "imag": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "angle": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "conj": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "polar": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },
     "complex_recip": {
       "shape": [1, 1, 32, 32],
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "values": "random"
     },

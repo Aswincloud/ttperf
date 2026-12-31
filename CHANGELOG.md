@@ -14,11 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Several operations can be profiled in one run (`ttperf add relu sqrt`): each is measured in its own profiler run under the same profile name and report label as a single-operation run, so `--json` reports and `--baseline` comparisons line up either way
 - A misspelt operation name gets a "did you mean" hint with the closest operation names instead of the full help text
 
+- When a case fails, errors or is skipped, the summary shows the lines of the test output that say why (pytest's `E ...` lines and short summary) and points to `--debug`; before, a bare `Status: FAILED` was all there was. The `--json` report carries the same lines in a `failure` list on every case that did not pass
+- A test path can be given relative to the tt-metal root from any directory (`ttperf tests/ttnn/unit_tests/test_x.py` with `TT_METAL_HOME` or `PYTHONPATH` set), also for directories
+
 ### Security
 - Profile names, test paths and parametrized test ids are now shell-quoted before being handed to the profiler, and test collection no longer goes through a shell
 - The bundled operations test file is always loaded from the installed package, never from the current directory
 
 ### Fixed
+- `--dtype` was ignored by the bundled binary operations that go through the common helper (`add`, `subtract`, `multiply`, the comparisons, `maximum`, `pow`, ...): they always ran as `bfloat16` while the summary and the `--json` report showed the requested dtype
+- The summary and the `--json` report show the dtype an operation really ran with when its test exists for one dtype only: `float32` for the complex operations and `i0_bw` (as already done with `int32` for the bitwise ones); `--list-ops` data and the website list the complex operations as `float32`
+- `glu`, `reglu`, `geglu` and `swiglu` ignored `--shape`; they now use a requested shape, and keep their `1,1,32,64` default (which the report now shows, instead of `1,1,32,32`) when only other settings are given
+- `--l1` is applied to the outputs of the complex operations and `--layout` to the bounds of `clip_binary`, which were fixed to DRAM / tile
+- A path relative to the tt-metal root passed the "does it exist" check but was then handed to pytest as typed, so from another directory nothing was collected
+- The summary's `Test:` line names the test that was asked for (`ttperf tests/test_demo.py::test_x` showed `demo` whenever pytest was not running verbosely)
+- `update_pypi.sh` stops at the first failing step instead of uploading whatever an earlier build left in `dist/`; both release scripts reject a malformed version such as `v0.2.2`
+- The bundled operations no longer need scipy to be installed (only `i1` uses it, for its reference result); before, a missing scipy failed every operation at import
+- `--list-ops` and the website list `bitwise_left_shift`, `bitwise_right_shift`, `assign`, `round_binary` and `clip_binary` as binary and `logical_not_` as unary
+- A profiler CSV with no device kernel durations (no rows, or the column empty in every row) was reported as `0.00 ns`, which reads like a measurement; it is now shown as `n/a` (`null` in the `--json` report) with a note that the device profiler was probably not active
+- With `--max-regression`, a run in which no case could be compared with the baseline no longer ends with "No case is slower than the baseline"; it says that the limit was not checked (the exit status is unchanged)
+- `--memory-config L1` (upper case) is accepted, like the same value in the config file
 - `ttperf add relu` silently profiled only the last operation, and `ttperf a.py b.py` only the last path; several operations are now all profiled, and combinations that cannot be profiled together (two test paths, a path plus operation names, more than one profile name) are refused with exit status 2
 - A test path that does not exist is reported immediately (exit status 1, `--json` report with `ok: false`) instead of starting the profiler and failing later with "CSV path not found" and a dump of its output
 - Ctrl-C while test cases are being collected, or between profiler runs, ends with "Aborted" and exit status 130 instead of a Python traceback; SIGTERM during collection is handled the same way as during profiling

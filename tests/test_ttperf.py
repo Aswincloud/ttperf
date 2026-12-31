@@ -5,6 +5,7 @@ Run with:
     pytest tests/test_ttperf.py -v --cov=ttperf
 """
 
+import ast
 import io
 import os
 import sys
@@ -286,6 +287,20 @@ class TestExtractTestConfigAndStatus(unittest.TestCase):
         output = "collected with 0 errors\n3 passed in 2.0s"
         result = t.extract_test_config_and_status(output)
         self.assertEqual(result['status'], 'PASSED')
+
+    def test_name_comes_from_the_target_when_it_names_a_test(self):
+        # Non-verbose pytest output has no node id, only the file name.
+        output = "tests/test_demo.py .   [100%]\n1 passed in 0.01s\n"
+        name = lambda cmd: t.extract_test_config_and_status(output, None, cmd)['test_name']
+        self.assertEqual(name('tests/test_demo.py::test_matmul'), 'matmul')
+        self.assertEqual(name('tests/test_demo.py::TestOps::test_add[1-bf16]'), 'add')
+        self.assertEqual(name('tests/test_demo.py::test_x[a::b]'), 'x')
+        # A file or class target still falls back to what the output shows.
+        self.assertEqual(name('tests/test_demo.py'), 'demo')
+        verbose = "tests/test_demo.py::TestOps::test_relu PASSED\n1 passed in 0.01s\n"
+        self.assertEqual(
+            t.extract_test_config_and_status(verbose, None, 'tests/test_demo.py::TestOps')['test_name'],
+            'relu')
 
     def test_failed_count_beats_passed(self):
         output = "1 failed, 2 passed in 3.0s"
@@ -1029,6 +1044,43 @@ class TestBundledOperationsFile(unittest.TestCase):
                 imported.add(node.module.split('.')[0])
         self.assertNotIn('pkg_resources', imported)
 
+    def test_only_needs_what_every_tt_metal_environment_has(self):
+        """Top-level imports are limited to the stdlib, pytest, torch and ttnn.
+
+        Anything else (scipy for the i1 reference) is imported inside the one
+        test that needs it, so its absence cannot fail all 263 operations.
+        """
+        allowed = {'pytest', 'torch', 'ttnn', 'typing', 'tests', 'os', 'json'}
+        imported = set()
+        for node in self._tree()[1].body:
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add((node.module or '').split('.')[0])
+        self.assertEqual(imported - allowed, set())
+
+    def test_cli_categories_agree_with_the_files_own_inventory(self):
+        """--list-ops and the website group operations the way the file does."""
+        ast, tree = self._tree()
+        inventory = {}
+        for node in tree.body:
+            if not (isinstance(node, ast.FunctionDef) and node.name.startswith('get_all_')):
+                continue
+            kind = node.name[len('get_all_'):-len('_operations')]
+            for ret in ast.walk(node):
+                if isinstance(ret, ast.Return) and isinstance(ret.value, ast.List):
+                    inventory[kind] = [e.value for e in ret.value.elts]
+        self.assertGreater(len(inventory.get('binary', [])), 50)
+        wrong = {
+            op: t.categorize_operation(op)
+            for kind in ('unary', 'binary', 'ternary', 'reduction')
+            for op in inventory[kind]
+            if t.categorize_operation(op) != kind.capitalize()
+        }
+        self.assertEqual(wrong, {})
+        for op in ('bitwise_left_shift', 'bitwise_right_shift'):
+            self.assertEqual(t.categorize_operation(op), 'Binary')
+
     def test_no_duplicate_test_methods(self):
         # A second definition silently replaces the first one in the class body.
         ast, tree = self._tree()
@@ -1117,7 +1169,7 @@ class TestMainWithFakeProfiler(unittest.TestCase):
             patch.object(t, 'load_config_file', return_value={}),
             patch.object(t, 'profile_one', side_effect=lambda *a, **k: next(outputs)),
             # The tests name placeholder paths (tests/x.py) that do not exist.
-            patch.object(t, 'missing_test_path', return_value=None),
+            patch.object(t, 'resolve_test_path', side_effect=lambda cmd: (cmd, None)),
             patch('builtins.print'),
         ]
         if cases is not None:
@@ -1331,6 +1383,20 @@ class TestCompareWithBaseline(unittest.TestCase):
                           'config': {'shape': '1, 1, 32, 32', 'dtype': 'bfloat16'}}}
         self.assertEqual(t.compare_with_baseline(results, baseline, max_regression=5), ['t'])
         self.assertAlmostEqual(results[0]['change_pct'], 10.0)
+
+    def test_a_gate_that_compared_nothing_says_so(self):
+        def printed(results):
+            regressions = t.compare_with_baseline(results, {'t': {'device_kernel_duration_ns': 100.0}}, 5.0)
+            with patch('builtins.print') as out:
+                t.print_baseline_comparison(results, 'base.json', 5.0, regressions)
+            return "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+
+        nothing = printed([self._result(duration=None)])
+        self.assertIn("was not checked", nothing)
+        self.assertNotIn("No case is slower", nothing)
+        compared = printed([self._result(duration=101.0)])
+        self.assertIn("No case is slower", compared)
+        self.assertNotIn("was not checked", compared)
 
     def test_only_cases_over_the_limit_are_listed(self):
         results = [self._result('a', 104.0), self._result('b', 131.0), self._result('c', 50.0)]
@@ -1656,3 +1722,378 @@ class TestMainTargets(unittest.TestCase):
         self.assertFalse(report['ok'])
         self.assertEqual([(c['test'], c['status']) for c in report['cases']],
                          [('TestEltwiseOperations::test_add', 'unknown')])
+
+
+# ---------------------------------------------------------------------------
+# The configuration that is reported is the one the bundled test runs with
+# ---------------------------------------------------------------------------
+
+def _load_bundled_ops(custom_env):
+    """Import the bundled operations file with ttnn/torch stubbed out.
+
+    Attribute lookups on the stubs are cached, so ``ttnn.float32`` is the same
+    object every time and can be compared.
+    """
+    import importlib.util
+    import types
+
+    class _Stub(types.ModuleType):
+        __path__ = []
+
+        def __getattr__(self, name):
+            if name.startswith('__'):
+                raise AttributeError(name)
+            value = MagicMock(name=f'{self.__name__}.{name}')
+            setattr(self, name, value)
+            return value
+
+    stubs = {name: _Stub(name) for name in (
+        'pytest', 'torch', 'ttnn', 'tests', 'tests.ttnn',
+        'tests.ttnn.utils_for_testing', 'scipy', 'scipy.special', 'numpy')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+    env.update(custom_env)
+    test_file = os.path.join(os.path.dirname(os.path.abspath(t.__file__)),
+                             'data', 'test_eltwise_operations.py')
+    with patch.dict(sys.modules, stubs), patch.dict(os.environ, env, clear=True), \
+            patch('builtins.print'):
+        spec = importlib.util.spec_from_file_location('_ttperf_bundled_ops_cfg', test_file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    created = []
+
+    def fake_create(shape, dtype, device, *args, **kwargs):
+        created.append((shape, dtype))
+        return MagicMock(), MagicMock()
+
+    module.create_test_tensor = fake_create
+    module.assert_tensors_close = lambda *a, **k: None
+    return module, stubs['ttnn'], created
+
+
+class TestBundledTestsHonourRequestedConfig(unittest.TestCase):
+
+    def test_binary_operations_use_the_requested_dtype(self):
+        module, ttnn, created = _load_bundled_ops({'TTPERF_CUSTOM_DTYPE': 'float32'})
+        module.run_binary_op_test(lambda a, b: a, lambda a, b: a, device=None)
+        self.assertEqual([dtype for _, dtype in created], [ttnn.float32, ttnn.float32])
+
+    def test_binary_operations_default_to_bfloat16(self):
+        module, ttnn, created = _load_bundled_ops({})
+        module.run_binary_op_test(lambda a, b: a, lambda a, b: a, device=None)
+        self.assertEqual(created, [((1, 1, 32, 32), ttnn.bfloat16)] * 2)
+
+    def test_glu_uses_a_requested_shape(self):
+        module, _, created = _load_bundled_ops({'TTPERF_CUSTOM_SHAPE': '(1, 1, 8, 16)'})
+        module.TestEltwiseOperations().test_glu(device=None)
+        self.assertEqual(created[0][0], (1, 1, 8, 16))
+
+    def test_glu_keeps_its_wide_default_when_only_other_settings_are_given(self):
+        module, _, created = _load_bundled_ops({'TTPERF_CUSTOM_MEMORY_CONFIG': 'l1'})
+        module.TestEltwiseOperations().test_glu(device=None)
+        self.assertEqual(created[0][0], (1, 1, 32, 64))
+        self.assertEqual(module.DEFAULT_SHAPE, (1, 1, 32, 32))
+
+    def test_complex_outputs_use_the_requested_memory(self):
+        module, ttnn, _ = _load_bundled_ops({'TTPERF_CUSTOM_MEMORY_CONFIG': 'l1'})
+        module.TestEltwiseOperations().test_real(device=None)
+        ttnn.real.assert_called_once()
+        self.assertIs(ttnn.real.call_args.kwargs['memory_config'], ttnn.L1_MEMORY_CONFIG)
+
+
+class TestEffectiveOperationConfig(unittest.TestCase):
+
+    REQUESTED = {'shape': (1, 1, 32, 32), 'dtype': 'bfloat16', 'layout': 'tile', 'memory_config': 'l1'}
+
+    def _cli(self, argv):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+        with patch.object(t, 'load_config_file', return_value={}), patch('builtins.print'), \
+                patch.dict(os.environ, env, clear=True):
+            opts = t.parse_cli(argv)
+            return opts, dict(os.environ)
+
+    def test_single_dtype_operations_report_their_dtype(self):
+        for op, dtype in (('bitwise_not', 'int32'), ('i0_bw', 'float32'),
+                          ('real', 'float32'), ('complex_recip', 'float32'), ('add', 'bfloat16')):
+            self.assertEqual(t.effective_operation_config(op, self.REQUESTED)['dtype'], dtype, op)
+
+    def test_requested_dtype_is_kept_for_ordinary_operations(self):
+        requested = dict(self.REQUESTED, dtype='float32')
+        self.assertEqual(t.effective_operation_config('add', requested), requested)
+
+    def test_shape_falls_back_to_the_operation_default_only_when_not_requested(self):
+        self.assertEqual(
+            t.effective_operation_config('glu', self.REQUESTED, shape_requested=False)['shape'],
+            (1, 1, 32, 64))
+        self.assertEqual(
+            t.effective_operation_config('glu', self.REQUESTED, shape_requested=True)['shape'],
+            (1, 1, 32, 32))
+
+    def test_cli_without_shape_leaves_the_shape_to_the_test(self):
+        opts, env = self._cli(['glu', '--l1', '-q'])
+        self.assertEqual(opts['custom_config']['shape'], (1, 1, 32, 64))
+        self.assertNotIn('TTPERF_CUSTOM_SHAPE', env)
+        self.assertEqual(env['TTPERF_CUSTOM_MEMORY_CONFIG'], 'l1')
+
+    def test_cli_with_shape_passes_it_on(self):
+        opts, env = self._cli(['glu', '--shape', '1,1,8,16', '-q'])
+        self.assertEqual(opts['custom_config']['shape'], (1, 1, 8, 16))
+        self.assertEqual(env['TTPERF_CUSTOM_SHAPE'], '(1, 1, 8, 16)')
+
+    def test_cli_reports_float32_for_complex_operations(self):
+        opts, _ = self._cli(['real', '--dtype', 'bf16', '-q'])
+        self.assertEqual(opts['custom_config']['dtype'], 'float32')
+
+    def test_several_operations_each_get_their_own_config(self):
+        opts, env = self._cli(['add', 'glu', 'i0_bw', '--l1', '-q'])
+        configs = [case['config'] for case in opts['operation_cases']]
+        self.assertEqual([c['shape'] for c in configs], [(1, 1, 32, 32), (1, 1, 32, 64), (1, 1, 32, 32)])
+        self.assertEqual([c['dtype'] for c in configs], ['bfloat16', 'bfloat16', 'float32'])
+        self.assertNotIn('TTPERF_CUSTOM_SHAPE', env)
+
+    def test_memory_config_value_is_case_insensitive(self):
+        opts, _ = self._cli(['add', '--memory-config', 'L1', '-q'])
+        self.assertEqual(opts['custom_config']['memory_config'], 'l1')
+
+
+# ---------------------------------------------------------------------------
+# Paths relative to the tt-metal root, typed from another directory
+# ---------------------------------------------------------------------------
+
+class TestResolveTestPath(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(os.path.realpath(self.tmp.name), 'checkout')
+        self.elsewhere = os.path.join(os.path.realpath(self.tmp.name), 'elsewhere')
+        os.makedirs(os.path.join(self.root, 'tests', 'unit'))
+        os.makedirs(self.elsewhere)
+        self.test_file = os.path.join(self.root, 'tests', 'unit', 'test_a.py')
+        with open(self.test_file, 'w') as f:
+            f.write("def test_x(): pass\n")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.elsewhere)
+        finder = patch.object(t, 'find_tt_metal_path', return_value=self.root)
+        finder.start()
+        self.addCleanup(finder.stop)
+
+    def test_path_below_the_root_is_rewritten(self):
+        self.assertEqual(t.resolve_test_path('tests/unit/test_a.py::test_x[1]'),
+                         (self.test_file + '::test_x[1]', None))
+
+    def test_existing_path_is_used_as_written(self):
+        open('test_here.py', 'w').close()
+        self.assertEqual(t.resolve_test_path('test_here.py::test_y'), ('test_here.py::test_y', None))
+
+    def test_missing_path_is_reported(self):
+        self.assertEqual(t.resolve_test_path('tests/unit/nope.py::test_x'),
+                         ('tests/unit/nope.py::test_x', 'tests/unit/nope.py'))
+
+    def test_directory_below_the_root_is_a_test_path_not_a_profile_name(self):
+        with patch.object(t, 'load_config_file', return_value={}), patch('builtins.print'):
+            opts = t.parse_cli(['tests/unit', '-q'])
+        self.assertEqual(opts['test_cmd'], 'tests/unit')
+        self.assertEqual(opts['name'], 'unit')
+
+    def test_profiler_is_given_the_resolved_path(self):
+        seen = []
+
+        def fake_profile(name, test_cmd, debug):
+            seen.append(test_cmd)
+            return "no csv here"
+
+        with patch.object(sys, 'argv', ['ttperf', 'tests/unit/test_a.py', '--no-split', '-q']), \
+                patch.object(t, 'load_config_file', return_value={}), \
+                patch.object(t, 'profile_one', side_effect=fake_profile), \
+                patch('builtins.print'), self.assertRaises(SystemExit):
+            t.main()
+        self.assertEqual(seen, [self.test_file])
+
+
+# ---------------------------------------------------------------------------
+# A failed case says why
+# ---------------------------------------------------------------------------
+
+class TestFailureExcerpt(unittest.TestCase):
+
+    OUTPUT = (
+        "running pytest\n"
+        "    def test_fail():\n"
+        ">       assert compute() == 3\n"
+        "E       assert 2 == 3\n"
+        "E        +  where 2 = compute()\n"
+        "Error: device log line that is not from pytest\n"
+        "=========================== short test summary info ===========================\n"
+        "\x1b[31mFAILED\x1b[0m tests/test_a.py::test_fail - assert 2 == 3\n"
+        "========================= 1 failed in 0.10s =========================\n"
+    )
+
+    def test_picks_pytest_error_and_summary_lines(self):
+        self.assertEqual(t.failure_excerpt(self.OUTPUT), [
+            "E       assert 2 == 3",
+            "E        +  where 2 = compute()",
+            "FAILED tests/test_a.py::test_fail - assert 2 == 3",
+        ])
+
+    def test_limit_duplicates_and_long_lines(self):
+        output = "E   same\n" * 3 + "".join(f"E   line {i}\n" for i in range(20)) + "E   " + "x" * 500
+        excerpt = t.failure_excerpt(output, limit=5)
+        self.assertEqual(len(excerpt), 5)
+        self.assertEqual(excerpt[:2], ["E   same", "E   line 0"])
+        self.assertLessEqual(len(t.failure_excerpt("E   " + "x" * 500)[0]), 200)
+
+    def test_missing_file_and_skip_reasons_are_shown(self):
+        output = "ERROR: file or directory not found: tests/x.py\nSKIPPED [1] a.py:3: needs N300\n"
+        self.assertEqual(len(t.failure_excerpt(output)), 2)
+
+    def test_nothing_for_a_clean_run(self):
+        self.assertEqual(t.failure_excerpt("collected 1 item\n\n1 passed in 0.1s\n"), [])
+
+    def _run_single(self, output, debug=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, 'ops.csv')
+            with open(csv_path, 'w') as f:
+                f.write("DEVICE KERNEL DURATION [ns]\n100\n")
+            full = output + f"OPs csv generated at: {csv_path}\n"
+            with patch.object(t, 'profile_one', return_value=full), patch('builtins.print') as out:
+                ok = t.run_single('n', 'tests/test_a.py::test_fail', debug, None, True, None)
+            return ok, "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+
+    def test_failed_run_prints_the_reason_and_a_hint(self):
+        ok, printed = self._run_single(self.OUTPUT)
+        self.assertFalse(ok)
+        self.assertIn("E       assert 2 == 3", printed)
+        self.assertIn("--debug", printed)
+
+    def test_debug_run_does_not_repeat_the_output(self):
+        _, printed = self._run_single(self.OUTPUT, debug=True)
+        self.assertNotIn("From the test output", printed)
+
+    def test_passing_run_prints_no_reason(self):
+        ok, printed = self._run_single("tests/test_a.py::test_fail PASSED\n1 passed in 0.1s\n")
+        self.assertTrue(ok)
+        self.assertNotIn("--debug", printed)
+
+    def test_per_case_summary_shows_the_reason_under_the_case(self):
+        with patch.object(t, 'profile_one', return_value=self.OUTPUT), patch('builtins.print') as out:
+            ok = t.run_per_case('n', [{'cmd': 'a.py::test_fail', 'label': 'test_fail'},
+                                      {'cmd': 'a.py::test_other', 'label': 'test_other'}],
+                                False, True, None)
+        printed = "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+        self.assertFalse(ok)
+        self.assertIn("        E       assert 2 == 3", printed)
+        self.assertIn("--debug", printed)
+
+    def test_json_report_carries_the_reason_for_failed_cases_only(self):
+        import json
+        results = [
+            {'label': 'test_ok', 'status': 'PASSED', 'duration': 1.0},
+            {'label': 'test_bad', 'status': 'FAILED', 'duration': 1.0,
+             'details': ['E   assert 2 == 3']},
+            {'label': 'test_gone', 'status': 'ERROR (no CSV)', 'duration': None},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'r.json')
+            t.write_json_report(path, 'n', results)
+            with open(path) as f:
+                ok, bad, gone = json.load(f)['cases']
+        self.assertNotIn('failure', ok)
+        self.assertEqual(bad['failure'], ['E   assert 2 == 3'])
+        self.assertEqual(gone['failure'], [])
+
+    def test_main_writes_the_reason_into_the_report(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, 'ops.csv')
+            with open(csv_path, 'w') as f:
+                f.write("DEVICE KERNEL DURATION [ns]\n100\n")
+            report_path = os.path.join(tmp, 'r.json')
+            full = self.OUTPUT + f"OPs csv generated at: {csv_path}\n"
+            with patch.object(sys, 'argv', ['ttperf', csv_path[:-4] + '.py::test_fail', '-q',
+                                            '--json', report_path]), \
+                    patch.object(t, 'load_config_file', return_value={}), \
+                    patch.object(t, 'resolve_test_path', side_effect=lambda cmd: (cmd, None)), \
+                    patch.object(t, 'profile_one', return_value=full), \
+                    patch('builtins.print'), self.assertRaises(SystemExit):
+                t.main()
+            with open(report_path) as f:
+                case = json.load(f)['cases'][0]
+        self.assertEqual(case['status'], 'FAILED')
+        self.assertIn('E       assert 2 == 3', case['failure'])
+
+
+# ---------------------------------------------------------------------------
+# A CSV without device kernel durations is not reported as "0.00 ns"
+# ---------------------------------------------------------------------------
+
+class TestMissingDurations(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _csv(self, body, name='ops.csv'):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w') as f:
+            f.write(body)
+        return path
+
+    def test_empty_column_is_missing_not_zero(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\nRelu,\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (None, t.NO_DURATIONS))
+        self.assertIsNone(t.safe_device_kernel_duration(path))
+
+    def test_csv_without_rows_is_missing(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (None, t.NO_DURATIONS))
+
+    def test_partly_filled_column_is_summed(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,100\nHostOp,\nRelu,50.5\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (150.5, None))
+
+    def test_a_real_zero_is_kept(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,0\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (0.0, None))
+
+    def test_missing_column_has_its_own_reason(self):
+        path = self._csv("OP CODE,OTHER\nAdd,1\n")
+        duration, reason = t.read_device_kernel_duration(path)
+        self.assertIsNone(duration)
+        self.assertNotEqual(reason, t.NO_DURATIONS)
+
+    def _printed(self, mock):
+        return "\n".join(" ".join(str(a) for a in call.args) for call in mock.call_args_list)
+
+    def test_single_run_shows_na_and_explains(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\n")
+        output = f"tests/test_a.py::test_x PASSED\n1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        results = []
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print') as out:
+            ok = t.run_single('n', 'tests/test_a.py::test_x', False, None, True, None, results)
+        printed = self._printed(out)
+        self.assertTrue(ok)  # the test itself passed
+        self.assertIn("total: n/a", printed)
+        self.assertNotIn("0.00 ns", printed)
+        self.assertIn("no device kernel durations", printed)
+        self.assertIsNone(results[0]['duration'])
+        self.assertEqual(results[0]['status'], 'PASSED')
+
+    def test_single_run_with_unreadable_csv_still_fails(self):
+        path = self._csv("OP CODE,OTHER\nAdd,1\n")
+        output = f"1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print'), \
+                self.assertRaises(SystemExit) as ctx:
+            t.run_single('n', 'tests/test_a.py::test_x', False, None, True, None)
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_per_case_run_explains_once(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\n")
+        output = f"1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        cases = [{'cmd': 'a.py::test_x[1]', 'label': 'test_x[1]'},
+                 {'cmd': 'a.py::test_x[2]', 'label': 'test_x[2]'}]
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print') as out:
+            t.run_per_case('n', cases, False, True, None)
+        printed = self._printed(out)
+        self.assertEqual(printed.count("no device kernel durations"), 1)
+        self.assertEqual(printed.count("DEVICE KERNEL DURATION [ns]: n/a"), 2)
