@@ -468,7 +468,10 @@ _BINARY_OPS = frozenset({
     "squared_difference", "bitwise_and", "bitwise_or", "bitwise_xor",
     "mul", "sub", "rpow", "rdiv", "ldexp", "xlogy", "nextafter", "bias_gelu",
     "addalpha", "subalpha", "isclose",
+    "bitwise_left_shift", "bitwise_right_shift", "assign", "round_binary", "clip_binary",
 })
+# In-place variants end in "_" and are binary, except this one.
+_UNARY_INPLACE_OPS = frozenset({"logical_not_"})
 
 
 def categorize_operation(op: str) -> str:
@@ -481,6 +484,8 @@ def categorize_operation(op: str) -> str:
         return "Reduction"
     if op in _COMPLEX_OPS:
         return "Complex"
+    if op in _UNARY_INPLACE_OPS:
+        return "Unary"
     if op in _BINARY_OPS or op.endswith("_"):
         return "Binary"
     return "Unary"

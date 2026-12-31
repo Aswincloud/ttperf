@@ -1059,6 +1059,28 @@ class TestBundledOperationsFile(unittest.TestCase):
                 imported.add((node.module or '').split('.')[0])
         self.assertEqual(imported - allowed, set())
 
+    def test_cli_categories_agree_with_the_files_own_inventory(self):
+        """--list-ops and the website group operations the way the file does."""
+        ast, tree = self._tree()
+        inventory = {}
+        for node in tree.body:
+            if not (isinstance(node, ast.FunctionDef) and node.name.startswith('get_all_')):
+                continue
+            kind = node.name[len('get_all_'):-len('_operations')]
+            for ret in ast.walk(node):
+                if isinstance(ret, ast.Return) and isinstance(ret.value, ast.List):
+                    inventory[kind] = [e.value for e in ret.value.elts]
+        self.assertGreater(len(inventory.get('binary', [])), 50)
+        wrong = {
+            op: t.categorize_operation(op)
+            for kind in ('unary', 'binary', 'ternary', 'reduction')
+            for op in inventory[kind]
+            if t.categorize_operation(op) != kind.capitalize()
+        }
+        self.assertEqual(wrong, {})
+        for op in ('bitwise_left_shift', 'bitwise_right_shift'):
+            self.assertEqual(t.categorize_operation(op), 'Binary')
+
     def test_no_duplicate_test_methods(self):
         # A second definition silently replaces the first one in the class body.
         ast, tree = self._tree()
