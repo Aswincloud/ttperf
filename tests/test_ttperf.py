@@ -5,6 +5,7 @@ Run with:
     pytest tests/test_ttperf.py -v --cov=ttperf
 """
 
+import ast
 import io
 import os
 import sys
@@ -1042,6 +1043,21 @@ class TestBundledOperationsFile(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split('.')[0])
         self.assertNotIn('pkg_resources', imported)
+
+    def test_only_needs_what_every_tt_metal_environment_has(self):
+        """Top-level imports are limited to the stdlib, pytest, torch and ttnn.
+
+        Anything else (scipy for the i1 reference) is imported inside the one
+        test that needs it, so its absence cannot fail all 263 operations.
+        """
+        allowed = {'pytest', 'torch', 'ttnn', 'typing', 'tests', 'os', 'json'}
+        imported = set()
+        for node in self._tree()[1].body:
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add((node.module or '').split('.')[0])
+        self.assertEqual(imported - allowed, set())
 
     def test_no_duplicate_test_methods(self):
         # A second definition silently replaces the first one in the class body.

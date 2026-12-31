@@ -5,8 +5,6 @@ import torch
 import ttnn
 from typing import List, Tuple, Optional
 from tests.ttnn.utils_for_testing import assert_with_pcc
-import scipy.special
-import numpy as np
 import os
 import json
 
@@ -532,6 +530,9 @@ class TestEltwiseOperations:
         run_unary_op_test(ttnn.tanh, torch.tanh, device)
 
     def test_i1(self, device):
+        # Imported here, not at the top of the file: scipy is only needed for
+        # this one reference result, and a missing scipy must not break every
+        # other operation.
         import scipy.special
         torch_input, ttnn_input = create_test_tensor(DEFAULT_SHAPE, DEFAULT_DTYPE, device, "positive")
         ttnn_result = ttnn.i1(ttnn_input)
