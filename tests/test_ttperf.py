@@ -287,6 +287,20 @@ class TestExtractTestConfigAndStatus(unittest.TestCase):
         result = t.extract_test_config_and_status(output)
         self.assertEqual(result['status'], 'PASSED')
 
+    def test_name_comes_from_the_target_when_it_names_a_test(self):
+        # Non-verbose pytest output has no node id, only the file name.
+        output = "tests/test_demo.py .   [100%]\n1 passed in 0.01s\n"
+        name = lambda cmd: t.extract_test_config_and_status(output, None, cmd)['test_name']
+        self.assertEqual(name('tests/test_demo.py::test_matmul'), 'matmul')
+        self.assertEqual(name('tests/test_demo.py::TestOps::test_add[1-bf16]'), 'add')
+        self.assertEqual(name('tests/test_demo.py::test_x[a::b]'), 'x')
+        # A file or class target still falls back to what the output shows.
+        self.assertEqual(name('tests/test_demo.py'), 'demo')
+        verbose = "tests/test_demo.py::TestOps::test_relu PASSED\n1 passed in 0.01s\n"
+        self.assertEqual(
+            t.extract_test_config_and_status(verbose, None, 'tests/test_demo.py::TestOps')['test_name'],
+            'relu')
+
     def test_failed_count_beats_passed(self):
         output = "1 failed, 2 passed in 3.0s"
         result = t.extract_test_config_and_status(output)

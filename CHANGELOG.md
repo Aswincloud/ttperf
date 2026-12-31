@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `glu`, `reglu`, `geglu` and `swiglu` ignored `--shape`; they now use a requested shape, and keep their `1,1,32,64` default (which the report now shows, instead of `1,1,32,32`) when only other settings are given
 - `--l1` is applied to the outputs of the complex operations and `--layout` to the bounds of `clip_binary`, which were fixed to DRAM / tile
 - A path relative to the tt-metal root passed the "does it exist" check but was then handed to pytest as typed, so from another directory nothing was collected
+- The summary's `Test:` line names the test that was asked for (`ttperf tests/test_demo.py::test_x` showed `demo` whenever pytest was not running verbosely)
+- `update_pypi.sh` stops at the first failing step instead of uploading whatever an earlier build left in `dist/`; both release scripts reject a malformed version such as `v0.2.2`
 - `--memory-config L1` (upper case) is accepted, like the same value in the config file
 - `ttperf add relu` silently profiled only the last operation, and `ttperf a.py b.py` only the last path; several operations are now all profiled, and combinations that cannot be profiled together (two test paths, a path plus operation names, more than one profile name) are refused with exit status 2
 - A test path that does not exist is reported immediately (exit status 1, `--json` report with `ok: false`) instead of starting the profiler and failing later with "CSV path not found" and a dump of its output

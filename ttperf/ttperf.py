@@ -1065,8 +1065,15 @@ def print_failure_details(status: str, excerpt: List[str], indent: str = "") -> 
             print(f"{indent}    {line}")
 
 
-def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) -> dict:
-    """Extract test configuration and pass/fail status from output and CSV."""
+def extract_test_config_and_status(output: str, csv_path: Optional[str] = None,
+                                   test_cmd: Optional[str] = None) -> dict:
+    """Extract test configuration and pass/fail status from output and CSV.
+
+    ``test_cmd`` is the target that was profiled. When it names a test function
+    (``file.py::test_x`` or ``file.py::TestClass::test_x[param]``) that name is
+    used; the output is only searched for a name when the target is a whole
+    file, class or directory.
+    """
     result: dict = {
         'config': {},
         'status': 'unknown',
@@ -1076,7 +1083,14 @@ def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) 
     # Anchor on '::test_' so we capture the test function name (works for both
     # function- and class-based tests) and never the filename (e.g. test_x.py).
     test_match = re.search(r'::test_([a-zA-Z0-9_]+)', output)
-    if test_match:
+    target_function = ''
+    if test_cmd and '::' in test_cmd:
+        target_function = test_cmd.partition('[')[0].rsplit('::', 1)[1]
+    if target_function.startswith('test_') and len(target_function) > 5:
+        # pytest only prints node ids when it is verbose, so without this a
+        # quiet run of tests/test_demo.py::test_x was labelled "demo".
+        result['test_name'] = target_function[5:]
+    elif test_match:
         result['test_name'] = test_match.group(1)
     else:
         test_method_match = re.search(r'\btest_([a-zA-Z0-9_]+)', output)
@@ -1586,7 +1600,7 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
         entry['details'] = failure_excerpt(full_output)
         sys.exit(1)
 
-    test_info = extract_test_config_and_status(full_output, csv_path)
+    test_info = extract_test_config_and_status(full_output, csv_path, test_cmd)
     entry['duration'] = duration
     entry['status'] = test_info['status']
     entry['config'] = custom_config or test_info['config']
@@ -1673,7 +1687,7 @@ def run_per_case(name, cases, debug, quiet, output_dir,
         if csv_path:
             entry['csv_path'] = csv_path
             entry['duration'] = safe_device_kernel_duration(csv_path)
-            info = extract_test_config_and_status(full_output, csv_path)
+            info = extract_test_config_and_status(full_output, csv_path, case['cmd'])
             entry['status'] = info['status']
             entry['config'] = case.get('config') or info['config']
             if entry['status'] != 'PASSED':
