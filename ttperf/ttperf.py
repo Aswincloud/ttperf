@@ -1546,7 +1546,7 @@ def print_baseline_comparison(results: List[dict], baseline_path: str,
         elif not any(r.get('change_pct') is not None for r in results):
             # Nothing was comparable (see the notes above): do not let that
             # read as "no regression".
-            print(f"⚠️  No case could be compared with the baseline, so the "
+            print(f"Warning: no case could be compared with the baseline, so the "
                   f"{max_regression:g}% limit was not checked.")
         else:
             print(f"No case is slower than the baseline by more than {max_regression:g}%.")
@@ -1645,7 +1645,7 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
     if duration is None:
-        print(f"⚠️  {NO_DURATIONS_HINT}")
+        print(f"Warning: {NO_DURATIONS_HINT}")
     if test_info['status'] != 'PASSED':
         entry['details'] = failure_excerpt(full_output)
         if not debug:
@@ -1748,7 +1748,7 @@ def run_per_case(name, cases, debug, quiet, output_dir,
 
     print_per_case_summary(results, quiet=quiet)
     if no_durations:
-        print(f"⚠️  {NO_DURATIONS_HINT}")
+        print(f"Warning: {NO_DURATIONS_HINT}")
     if not debug and any(r['status'] != 'PASSED' for r in results):
         print("Re-run with --debug to see the full test output.")
 
