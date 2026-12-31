@@ -1349,7 +1349,7 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     for i, r in enumerate(results, 1):
         print(f"[{i}] {r['label']}")
         print(f"    Status: {r['status']}")
-        print_failure_details(r['status'], r.get('details') or [], indent="    ")
+        print_failure_details(r['status'], (r.get('details') or [])[:4], indent="    ")
         cfg = r.get('config') or {}
         if cfg:
             parts = [f"{k}={cfg[k]}" for k in ('shape', 'dtype', 'layout', 'memory_config') if k in cfg]
@@ -1518,6 +1518,10 @@ def write_json_report(path: str, name: str, results: List[dict],
             'copied_to': r.get('copied'),
             'config': _json_config(r.get('config')),
         }
+        if case['status'] != 'PASSED':
+            # Why it did not pass, as far as the test output says (may be
+            # empty). Passing cases do not carry the key.
+            case['failure'] = list(r.get('details') or [])
         if comparison is not None:
             case['baseline_duration_ns'] = r.get('baseline_ns')
             case['change_pct'] = r.get('change_pct')
@@ -1571,6 +1575,7 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
         print("Raw output:")
         print(full_output)
         entry['status'] = 'ERROR (no CSV)'
+        entry['details'] = failure_excerpt(full_output)
         sys.exit(1)
 
     entry['csv_path'] = csv_path
@@ -1578,6 +1583,7 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     if duration is None:
         print("\n❌ Could not read DEVICE KERNEL DURATION from CSV.")
         entry['status'] = 'ERROR (unreadable CSV)'
+        entry['details'] = failure_excerpt(full_output)
         sys.exit(1)
 
     test_info = extract_test_config_and_status(full_output, csv_path)
@@ -1585,11 +1591,13 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     entry['status'] = test_info['status']
     entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
-    if test_info['status'] != 'PASSED' and not debug:
-        # Without --debug the test output is not shown, so a bare "FAILED"
-        # would leave no clue about what went wrong.
-        print_failure_details(test_info['status'], failure_excerpt(full_output))
-        print("Re-run with --debug to see the full test output.")
+    if test_info['status'] != 'PASSED':
+        entry['details'] = failure_excerpt(full_output)
+        if not debug:
+            # Without --debug the test output is not shown, so a bare "FAILED"
+            # would leave no clue about what went wrong.
+            print_failure_details(test_info['status'], entry['details'])
+            print("Re-run with --debug to see the full test output.")
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
@@ -1669,7 +1677,7 @@ def run_per_case(name, cases, debug, quiet, output_dir,
             entry['status'] = info['status']
             entry['config'] = case.get('config') or info['config']
             if entry['status'] != 'PASSED':
-                entry['details'] = failure_excerpt(full_output, limit=4)
+                entry['details'] = failure_excerpt(full_output)
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
                 dest = os.path.join(output_dir, os.path.basename(csv_path))
@@ -1677,7 +1685,7 @@ def run_per_case(name, cases, debug, quiet, output_dir,
                 entry['copied'] = dest
         else:
             entry['status'] = 'ERROR (no CSV)'
-            entry['details'] = failure_excerpt(full_output, limit=4)
+            entry['details'] = failure_excerpt(full_output)
             logger.debug("No CSV produced for case %s", case['label'])
 
     print_per_case_summary(results, quiet=quiet)

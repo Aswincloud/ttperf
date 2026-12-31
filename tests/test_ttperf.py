@@ -1918,3 +1918,40 @@ class TestFailureExcerpt(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("        E       assert 2 == 3", printed)
         self.assertIn("--debug", printed)
+
+    def test_json_report_carries_the_reason_for_failed_cases_only(self):
+        import json
+        results = [
+            {'label': 'test_ok', 'status': 'PASSED', 'duration': 1.0},
+            {'label': 'test_bad', 'status': 'FAILED', 'duration': 1.0,
+             'details': ['E   assert 2 == 3']},
+            {'label': 'test_gone', 'status': 'ERROR (no CSV)', 'duration': None},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'r.json')
+            t.write_json_report(path, 'n', results)
+            with open(path) as f:
+                ok, bad, gone = json.load(f)['cases']
+        self.assertNotIn('failure', ok)
+        self.assertEqual(bad['failure'], ['E   assert 2 == 3'])
+        self.assertEqual(gone['failure'], [])
+
+    def test_main_writes_the_reason_into_the_report(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, 'ops.csv')
+            with open(csv_path, 'w') as f:
+                f.write("DEVICE KERNEL DURATION [ns]\n100\n")
+            report_path = os.path.join(tmp, 'r.json')
+            full = self.OUTPUT + f"OPs csv generated at: {csv_path}\n"
+            with patch.object(sys, 'argv', ['ttperf', csv_path[:-4] + '.py::test_fail', '-q',
+                                            '--json', report_path]), \
+                    patch.object(t, 'load_config_file', return_value={}), \
+                    patch.object(t, 'resolve_test_path', side_effect=lambda cmd: (cmd, None)), \
+                    patch.object(t, 'profile_one', return_value=full), \
+                    patch('builtins.print'), self.assertRaises(SystemExit):
+                t.main()
+            with open(report_path) as f:
+                case = json.load(f)['cases'][0]
+        self.assertEqual(case['status'], 'FAILED')
+        self.assertIn('E       assert 2 == 3', case['failure'])

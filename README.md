@@ -181,6 +181,11 @@ ttperf --quiet add --json results/add.json
 Parametrized tests produce one entry per case, and so does a run over several
 operations (`ttperf add relu --json ops.json`); `ok` is true only if every case passed.
 
+A case that did not pass also has a `failure` list: the lines of the test output
+that say why (the same ones printed under the summary), e.g.
+`"failure": ["E   assert 2 == 3", "FAILED tests/test_x.py::test_y - assert 2 == 3"]`.
+It is empty when the output gave no reason.
+
 ### Comparing with a baseline
 
 `--baseline FILE` takes a report written by an earlier `--json` run and prints how

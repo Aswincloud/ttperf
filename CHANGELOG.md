@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Several operations can be profiled in one run (`ttperf add relu sqrt`): each is measured in its own profiler run under the same profile name and report label as a single-operation run, so `--json` reports and `--baseline` comparisons line up either way
 - A misspelt operation name gets a "did you mean" hint with the closest operation names instead of the full help text
 
-- When a case fails, errors or is skipped, the summary shows the lines of the test output that say why (pytest's `E ...` lines and short summary) and points to `--debug`; before, a bare `Status: FAILED` was all there was
+- When a case fails, errors or is skipped, the summary shows the lines of the test output that say why (pytest's `E ...` lines and short summary) and points to `--debug`; before, a bare `Status: FAILED` was all there was. The `--json` report carries the same lines in a `failure` list on every case that did not pass
 - A test path can be given relative to the tt-metal root from any directory (`ttperf tests/ttnn/unit_tests/test_x.py` with `TT_METAL_HOME` or `PYTHONPATH` set), also for directories
 
 ### Security
