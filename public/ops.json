@@ -109,7 +109,7 @@
     {
       "name": "angle",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
@@ -305,21 +305,21 @@
     {
       "name": "complex_recip",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
     {
       "name": "complex_tensor",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
     {
       "name": "conj",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
@@ -774,7 +774,7 @@
     {
       "name": "imag",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
@@ -1257,7 +1257,7 @@
     {
       "name": "polar",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },
@@ -1320,7 +1320,7 @@
     {
       "name": "real",
       "category": "Complex",
-      "dtype": "bfloat16",
+      "dtype": "float32",
       "layout": "tile",
       "shape": "1x1x32x32"
     },

@@ -63,6 +63,33 @@ def get_expected_config_for_operation(operation_name: str) -> dict:
     }
 
 
+def effective_operation_config(operation_name: str, requested: dict,
+                               shape_requested: bool = True) -> dict:
+    """The configuration an operation's bundled test really runs with.
+
+    ``requested`` is what the flags / config file asked for. Two things can
+    differ from it, and the summary and JSON report must say what was measured:
+
+    * the dtype, for tests that only exist for one dtype (the bitwise
+      operations are int32, the complex ones and ``i0_bw`` float32) — these
+      are the operations whose configured dtype is not the default one;
+    * the shape, when none was requested: the test keeps its own default
+      (the GLU family uses a last dimension twice as wide).
+    """
+    config = dict(requested)
+    try:
+        configs = load_operation_configs()
+        op_config = get_operation_config(operation_name)
+    except Exception:
+        logger.debug("Could not load the operation configs", exc_info=True)
+        return config
+    if op_config.get('dtype') and op_config['dtype'] != configs['defaults'].get('dtype'):
+        config['dtype'] = op_config['dtype']
+    if not shape_requested and op_config.get('shape'):
+        config['shape'] = tuple(op_config['shape'])
+    return config
+
+
 def get_test_file_path() -> str:
     """Get the path to the test_eltwise_operations.py file."""
     # The copy bundled with the package always wins. It is resolved relative to
@@ -267,18 +294,27 @@ def validate_memory_config(memory_config_str: str) -> str:
 
 
 def set_test_configuration(
-    shape: tuple,
+    shape: Optional[tuple],
     dtype: str,
     layout: str,
     memory_config: Optional[str] = None,
     operation_name: Optional[str] = None,
-    quiet: bool = False
+    quiet: bool = False,
+    display_shape: Optional[tuple] = None
 ) -> None:
-    """Set environment variables for test configuration."""
+    """Set environment variables for test configuration.
+
+    ``shape`` is None when no shape was requested: the variable is then left
+    unset so every bundled test keeps its own default shape (``display_shape``
+    is what gets printed in that case, when it is known).
+    """
     if operation_name and operation_name.startswith('bitwise_'):
         dtype = 'int32'
 
-    os.environ['TTPERF_CUSTOM_SHAPE'] = str(shape)
+    if shape is None:
+        os.environ.pop('TTPERF_CUSTOM_SHAPE', None)
+    else:
+        os.environ['TTPERF_CUSTOM_SHAPE'] = str(shape)
     os.environ['TTPERF_CUSTOM_DTYPE'] = dtype
     os.environ['TTPERF_CUSTOM_LAYOUT'] = layout
     if memory_config:
@@ -286,6 +322,8 @@ def set_test_configuration(
 
     if not quiet:
         print(f"🔧 Using custom configuration:")
+        if shape is None:
+            shape = display_shape if display_shape is not None else "each operation's default"
         print(f"   Shape: {shape}")
         print(f"   Dtype: {dtype}")
         print(f"   Layout: {layout}")
@@ -516,12 +554,26 @@ def missing_test_path(test_cmd: str) -> Optional[str]:
     The path is looked up from the current directory and from the tt-metal
     root, so nothing that pytest could resolve is rejected.
     """
-    path = test_cmd.split('::', 1)[0]
+    return resolve_test_path(test_cmd)[1]
+
+
+def resolve_test_path(test_cmd: str) -> Tuple[str, Optional[str]]:
+    """Return ``(test_cmd to run, missing path or None)``.
+
+    A path that exists from the current directory is used as written. One that
+    only exists below the tt-metal root (``tests/ttnn/...`` typed from some
+    other directory, with ``TT_METAL_HOME`` or ``PYTHONPATH`` pointing at the
+    checkout) is rewritten to that location: the profiler runs pytest from the
+    current directory, where the path as typed would not be found.
+    """
+    path, sep, node = test_cmd.partition('::')
     if not path or os.path.exists(path):
-        return None
-    if not os.path.isabs(path) and os.path.exists(os.path.join(find_tt_metal_path(), path)):
-        return None
-    return path
+        return test_cmd, None
+    if not os.path.isabs(path):
+        candidate = os.path.join(find_tt_metal_path(), path)
+        if os.path.exists(candidate):
+            return candidate + sep + node, None
+    return test_cmd, path
 
 
 def parse_args(argv: List[str]) -> Tuple:
@@ -560,7 +612,7 @@ def parse_cli(argv: List[str]) -> dict:
     parser.add_argument('--shape', type=str, default=file_config.get('shape'))
     parser.add_argument('--dtype', type=str, default=file_config.get('dtype'))
     parser.add_argument('--layout', type=str, default=file_config.get('layout'))
-    parser.add_argument('--memory-config', type=str, choices=['dram', 'l1'],
+    parser.add_argument('--memory-config', type=str.lower, choices=['dram', 'l1'],
                         default=file_config.get('memory_config', 'dram'))
     parser.add_argument('--dram', action='store_const', const='dram', dest='memory_config')
     parser.add_argument('--l1', action='store_const', const='l1', dest='memory_config')
@@ -608,6 +660,10 @@ def parse_cli(argv: List[str]) -> dict:
             if arg.lower() not in operations:
                 operations.append(arg.lower())
         elif os.path.exists(arg):
+            test_paths.append(arg)
+        elif not is_bare_word and resolve_test_path(arg)[1] is None:
+            # A directory below the tt-metal root, typed from somewhere else
+            # (tests/ttnn/unit_tests with TT_METAL_HOME set).
             test_paths.append(arg)
         else:
             names.append(arg)
@@ -680,27 +736,33 @@ def parse_cli(argv: List[str]) -> dict:
 
     if user_passed_config or (file_has_config and is_operation_run):
         if is_operation_run:
-            shape = parse_shape(args.shape) if args.shape else (1, 1, 32, 32)
-            dtype = validate_dtype(args.dtype) if args.dtype else "bfloat16"
-            layout = validate_layout(args.layout) if args.layout else "tile"
-            memory_config = validate_memory_config(args.memory_config) if args.memory_config else "dram"
-
-            # Bitwise operations only exist for integers. In a run that mixes
-            # them with other operations the requested dtype is kept; the
-            # bundled bitwise tests pick int32 themselves.
-            all_bitwise = bool(operations) and all(op.startswith('bitwise_') for op in operations)
-            if all_bitwise:
-                dtype = 'int32'
-
-            custom_config = {
-                'shape': shape,
-                'dtype': dtype,
-                'layout': layout,
-                'memory_config': memory_config
+            shape_requested = bool(args.shape)
+            requested_config = {
+                'shape': parse_shape(args.shape) if shape_requested else (1, 1, 32, 32),
+                'dtype': validate_dtype(args.dtype) if args.dtype else "bfloat16",
+                'layout': validate_layout(args.layout) if args.layout else "tile",
+                'memory_config': (validate_memory_config(args.memory_config)
+                                  if args.memory_config else "dram"),
             }
 
-            set_test_configuration(shape, dtype, layout, memory_config,
-                                   operation_name if all_bitwise else None, quiet=args.quiet)
+            # What the summary and the report show is what the test really
+            # runs with: some bundled tests exist for one dtype only (bitwise
+            # is int32, complex is float32) and, without --shape, each keeps
+            # its own default shape. With several operations this is worked
+            # out per operation further down.
+            if operations:
+                custom_config = effective_operation_config(
+                    operations[0], requested_config, shape_requested)
+            else:
+                custom_config = dict(requested_config)
+            shown = custom_config if len(operations) <= 1 else requested_config
+
+            # Without --shape the variable stays unset, so each test falls
+            # back to its own default shape.
+            set_test_configuration(
+                shown['shape'] if shape_requested else None,
+                shown['dtype'], shown['layout'], shown['memory_config'], quiet=args.quiet,
+                display_shape=shown['shape'] if len(operations) <= 1 else None)
         else:
             if not args.quiet:
                 print("Warning: Custom configuration options only work with operation names, not test files.")
@@ -718,11 +780,10 @@ def parse_cli(argv: List[str]) -> dict:
                 'name': f"{name}_{op}" if name else method,
             }
             if custom_config:
-                # What the report records for this case. The bundled bitwise
-                # tests always run with int32, whatever dtype was requested.
-                case['config'] = dict(custom_config)
-                if op.startswith('bitwise_'):
-                    case['config']['dtype'] = 'int32'
+                # What the report records for this case: the configuration
+                # this operation's test really runs with.
+                case['config'] = effective_operation_config(
+                    op, requested_config, shape_requested)
             operation_cases.append(case)
         if not name:
             name = "ops"
@@ -969,6 +1030,39 @@ def detect_test_status(output: str) -> str:
     if 'FAILED' in output:
         return 'FAILED'
     return 'unknown'
+
+
+_EXCERPT_PREFIXES = ('E  ', 'FAILED ', 'ERROR ', 'ERROR: ', 'SKIPPED [')
+
+
+def failure_excerpt(output: str, limit: int = 8) -> List[str]:
+    """The lines of pytest's output that say why a test did not pass.
+
+    Picks pytest's own error lines (``E   ...``) and its short summary /
+    collection errors (``FAILED ...``, ``ERROR ...``, ``SKIPPED [n] ...``),
+    without duplicates, at most ``limit`` of them. Empty when nothing in the
+    output looks like one.
+    """
+    picked: List[str] = []
+    for raw_line in output.splitlines():
+        line = _ANSI_ESCAPE.sub('', raw_line).rstrip()
+        if not line.startswith(_EXCERPT_PREFIXES):
+            continue
+        if len(line) > 200:
+            line = line[:197] + '...'
+        if line not in picked:
+            picked.append(line)
+            if len(picked) >= limit:
+                break
+    return picked
+
+
+def print_failure_details(status: str, excerpt: List[str], indent: str = "") -> None:
+    """Say why a case did not pass, as far as the test output tells."""
+    if excerpt:
+        print(f"{indent}From the test output ({status}):")
+        for line in excerpt:
+            print(f"{indent}    {line}")
 
 
 def extract_test_config_and_status(output: str, csv_path: Optional[str] = None) -> dict:
@@ -1255,6 +1349,7 @@ def print_per_case_summary(results: List[dict], quiet: bool = False) -> None:
     for i, r in enumerate(results, 1):
         print(f"[{i}] {r['label']}")
         print(f"    Status: {r['status']}")
+        print_failure_details(r['status'], r.get('details') or [], indent="    ")
         cfg = r.get('config') or {}
         if cfg:
             parts = [f"{k}={cfg[k]}" for k in ('shape', 'dtype', 'layout', 'memory_config') if k in cfg]
@@ -1490,6 +1585,11 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     entry['status'] = test_info['status']
     entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
+    if test_info['status'] != 'PASSED' and not debug:
+        # Without --debug the test output is not shown, so a bare "FAILED"
+        # would leave no clue about what went wrong.
+        print_failure_details(test_info['status'], failure_excerpt(full_output))
+        print("Re-run with --debug to see the full test output.")
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
@@ -1568,6 +1668,8 @@ def run_per_case(name, cases, debug, quiet, output_dir,
             info = extract_test_config_and_status(full_output, csv_path)
             entry['status'] = info['status']
             entry['config'] = case.get('config') or info['config']
+            if entry['status'] != 'PASSED':
+                entry['details'] = failure_excerpt(full_output, limit=4)
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
                 dest = os.path.join(output_dir, os.path.basename(csv_path))
@@ -1575,9 +1677,12 @@ def run_per_case(name, cases, debug, quiet, output_dir,
                 entry['copied'] = dest
         else:
             entry['status'] = 'ERROR (no CSV)'
+            entry['details'] = failure_excerpt(full_output, limit=4)
             logger.debug("No CSV produced for case %s", case['label'])
 
     print_per_case_summary(results, quiet=quiet)
+    if not debug and any(r['status'] != 'PASSED' for r in results):
+        print("Re-run with --debug to see the full test output.")
 
     return all(r['status'] == 'PASSED' for r in results)
 
@@ -1629,7 +1734,12 @@ def main() -> None:
     try:
         # A mistyped path is reported now, before the profiler is started
         # (inside the try, so --json still gets a report saying ok: false).
-        missing = None if is_operation else missing_test_path(test_cmd)
+        missing = None
+        if not is_operation:
+            # Also turns a path given relative to the tt-metal root into one
+            # that pytest can find from the current directory.
+            test_cmd, missing = resolve_test_path(test_cmd)
+            cases = [{'cmd': test_cmd, 'label': test_cmd}]
         if missing:
             print(f"❌ Test path not found: {missing}")
             print("   Check the spelling, or run 'ttperf --list-ops' if you meant an operation name.")

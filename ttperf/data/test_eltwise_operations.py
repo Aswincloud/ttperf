@@ -81,7 +81,8 @@ def get_custom_config():
             except:
                 shape = (1, 1, 32, 32)
         else:
-            shape = (1, 1, 32, 32)
+            # No shape requested: each test keeps its own default shape.
+            shape = None
         
         # Parse custom dtype
         if custom_dtype:
@@ -130,6 +131,9 @@ DEFAULT_SHAPE = custom_shape if custom_shape else (1, 1, 32, 32)
 DEFAULT_DTYPE = custom_dtype if custom_dtype else ttnn.bfloat16
 DEFAULT_MEMORY_CONFIG = custom_memory_config if custom_memory_config else ttnn.DRAM_MEMORY_CONFIG
 DEFAULT_VALUES = "range"
+# The GLU family splits the last dimension in two, so its default is twice as
+# wide. A shape requested through ttperf is used as given.
+GLU_SHAPE = custom_shape if custom_shape else (1, 1, 32, 64)
 
 # Note: Individual tests will override DEFAULT_DTYPE with operation-specific dtypes
 # using get_operation_dtype() function
@@ -269,6 +273,7 @@ def run_unary_op_test(ttnn_op, torch_op, device, shape=None, dtype=None, values=
 def run_binary_op_test(ttnn_op, torch_op, device, shape=None, dtype=None, values=None, min_val=None, max_val=None):
     """Helper function to test binary operations."""
     shape = shape or DEFAULT_SHAPE
+    dtype = dtype or DEFAULT_DTYPE  # honour --dtype, like every other helper
     values = values or DEFAULT_VALUES
 
     # Create test tensors with the specified dtype
@@ -730,7 +735,7 @@ class TestEltwiseOperations:
 
     def test_glu(self, device):
         # GLU requires input with even number of channels for splitting
-        shape = (1, 1, 32, 64)  # Use even last dimension
+        shape = GLU_SHAPE  # even last dimension unless --shape says otherwise
         torch_input, ttnn_input = create_test_tensor(shape, DEFAULT_DTYPE, device)
         dim = -1
         ttnn_result = ttnn.glu(ttnn_input, dim)
@@ -739,7 +744,7 @@ class TestEltwiseOperations:
 
     def test_reglu(self, device):
         # REGLU requires input with even number of channels for splitting  
-        shape = (1, 1, 32, 64)  # Use even last dimension
+        shape = GLU_SHAPE  # even last dimension unless --shape says otherwise
         torch_input, ttnn_input = create_test_tensor(shape, DEFAULT_DTYPE, device)
         ttnn_result = ttnn.reglu(ttnn_input)
         # REGLU: x1 * relu(x2) where x1, x2 are split halves
@@ -749,7 +754,7 @@ class TestEltwiseOperations:
 
     def test_geglu(self, device):
         # GEGLU requires input with even number of channels for splitting
-        shape = (1, 1, 32, 64)  # Use even last dimension
+        shape = GLU_SHAPE  # even last dimension unless --shape says otherwise
         torch_input, ttnn_input = create_test_tensor(shape, DEFAULT_DTYPE, device)
         ttnn_result = ttnn.geglu(ttnn_input)
         # GEGLU: x1 * gelu(x2) where x1, x2 are split halves
@@ -759,7 +764,7 @@ class TestEltwiseOperations:
 
     def test_swiglu(self, device):
         # SWIGLU requires input with even number of channels for splitting
-        shape = (1, 1, 32, 64)  # Use even last dimension
+        shape = GLU_SHAPE  # even last dimension unless --shape says otherwise
         torch_input, ttnn_input = create_test_tensor(shape, DEFAULT_DTYPE, device)
         ttnn_result = ttnn.swiglu(ttnn_input)
         # SWIGLU: x1 * swish(x2) where x1, x2 are split halves
@@ -1235,9 +1240,9 @@ class TestEltwiseOperations:
         
         # Create min and max tensors with proper ranges
         torch_min = torch_min_base * 0.5 - 1.0
-        ttnn_min = ttnn.from_torch(torch_min, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_min = ttnn.from_torch(torch_min, layout=custom_layout if custom_layout else ttnn.TILE_LAYOUT, device=device, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_max = torch_max_base * 0.5 + 1.0
-        ttnn_max = ttnn.from_torch(torch_max, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_max = ttnn.from_torch(torch_max, layout=custom_layout if custom_layout else ttnn.TILE_LAYOUT, device=device, memory_config=DEFAULT_MEMORY_CONFIG)
         
         ttnn_result = ttnn.clip(ttnn_input, ttnn_min, ttnn_max)
         torch_result = torch.clip(torch_input, torch_min, torch_max)
@@ -1379,8 +1384,8 @@ class TestEltwiseOperations:
         torch_complex = torch.complex(torch_real, torch_imag)
         
         # Extract real and imaginary parts for comparison  
-        ttnn_result_real = ttnn.real(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn_result_imag = ttnn.imag(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_real = ttnn.real(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_result_imag = ttnn.imag(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result_real = torch.real(torch_complex)
         torch_result_imag = torch.imag(torch_complex)
         
@@ -1393,7 +1398,7 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         torch_complex = torch.complex(torch_real, torch_imag)
         
-        ttnn_result = ttnn.real(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result = ttnn.real(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result = torch.real(torch_complex)
         assert_tensors_close(ttnn_result, torch_result)
 
@@ -1403,7 +1408,7 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         torch_complex = torch.complex(torch_real, torch_imag)
         
-        ttnn_result = ttnn.imag(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result = ttnn.imag(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result = torch.imag(torch_complex)
         assert_tensors_close(ttnn_result, torch_result)
 
@@ -1413,7 +1418,7 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         torch_complex = torch.complex(torch_real, torch_imag)
         
-        ttnn_result = ttnn.angle(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result = ttnn.angle(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result = torch.angle(torch_complex)
         assert_tensors_close(ttnn_result, torch_result)
 
@@ -1423,12 +1428,12 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         torch_complex = torch.complex(torch_real, torch_imag)
         
-        ttnn_result_complex = ttnn.conj(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_complex = ttnn.conj(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result = torch.conj(torch_complex)
         
         # Extract real and imaginary parts for comparison
-        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result_real = torch.real(torch_result)
         torch_result_imag = torch.imag(torch_result)
         
@@ -1444,11 +1449,11 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         
         # Just verify the operation runs successfully
-        ttnn_result_complex = ttnn.polar(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_complex = ttnn.polar(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         
         # Verify we can extract real and imaginary parts
-        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         
         # Basic shape and dtype checks
         assert ttnn_result_real.shape == ttnn_real.shape
@@ -1462,12 +1467,12 @@ class TestEltwiseOperations:
         ttnn_complex = ttnn.complex_tensor(ttnn_real, ttnn_imag)
         torch_complex = torch.complex(torch_real, torch_imag)
         
-        ttnn_result_complex = ttnn.reciprocal(ttnn_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_complex = ttnn.reciprocal(ttnn_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result = torch.reciprocal(torch_complex)
         
         # Extract real and imaginary parts for comparison
-        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn_result_real = ttnn.real(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
+        ttnn_result_imag = ttnn.imag(ttnn_result_complex, memory_config=DEFAULT_MEMORY_CONFIG)
         torch_result_real = torch.real(torch_result)
         torch_result_imag = torch.imag(torch_result)
         

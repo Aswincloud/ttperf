@@ -1117,7 +1117,7 @@ class TestMainWithFakeProfiler(unittest.TestCase):
             patch.object(t, 'load_config_file', return_value={}),
             patch.object(t, 'profile_one', side_effect=lambda *a, **k: next(outputs)),
             # The tests name placeholder paths (tests/x.py) that do not exist.
-            patch.object(t, 'missing_test_path', return_value=None),
+            patch.object(t, 'resolve_test_path', side_effect=lambda cmd: (cmd, None)),
             patch('builtins.print'),
         ]
         if cases is not None:
@@ -1656,3 +1656,265 @@ class TestMainTargets(unittest.TestCase):
         self.assertFalse(report['ok'])
         self.assertEqual([(c['test'], c['status']) for c in report['cases']],
                          [('TestEltwiseOperations::test_add', 'unknown')])
+
+
+# ---------------------------------------------------------------------------
+# The configuration that is reported is the one the bundled test runs with
+# ---------------------------------------------------------------------------
+
+def _load_bundled_ops(custom_env):
+    """Import the bundled operations file with ttnn/torch stubbed out.
+
+    Attribute lookups on the stubs are cached, so ``ttnn.float32`` is the same
+    object every time and can be compared.
+    """
+    import importlib.util
+    import types
+
+    class _Stub(types.ModuleType):
+        __path__ = []
+
+        def __getattr__(self, name):
+            if name.startswith('__'):
+                raise AttributeError(name)
+            value = MagicMock(name=f'{self.__name__}.{name}')
+            setattr(self, name, value)
+            return value
+
+    stubs = {name: _Stub(name) for name in (
+        'pytest', 'torch', 'ttnn', 'tests', 'tests.ttnn',
+        'tests.ttnn.utils_for_testing', 'scipy', 'scipy.special', 'numpy')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+    env.update(custom_env)
+    test_file = os.path.join(os.path.dirname(os.path.abspath(t.__file__)),
+                             'data', 'test_eltwise_operations.py')
+    with patch.dict(sys.modules, stubs), patch.dict(os.environ, env, clear=True), \
+            patch('builtins.print'):
+        spec = importlib.util.spec_from_file_location('_ttperf_bundled_ops_cfg', test_file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    created = []
+
+    def fake_create(shape, dtype, device, *args, **kwargs):
+        created.append((shape, dtype))
+        return MagicMock(), MagicMock()
+
+    module.create_test_tensor = fake_create
+    module.assert_tensors_close = lambda *a, **k: None
+    return module, stubs['ttnn'], created
+
+
+class TestBundledTestsHonourRequestedConfig(unittest.TestCase):
+
+    def test_binary_operations_use_the_requested_dtype(self):
+        module, ttnn, created = _load_bundled_ops({'TTPERF_CUSTOM_DTYPE': 'float32'})
+        module.run_binary_op_test(lambda a, b: a, lambda a, b: a, device=None)
+        self.assertEqual([dtype for _, dtype in created], [ttnn.float32, ttnn.float32])
+
+    def test_binary_operations_default_to_bfloat16(self):
+        module, ttnn, created = _load_bundled_ops({})
+        module.run_binary_op_test(lambda a, b: a, lambda a, b: a, device=None)
+        self.assertEqual(created, [((1, 1, 32, 32), ttnn.bfloat16)] * 2)
+
+    def test_glu_uses_a_requested_shape(self):
+        module, _, created = _load_bundled_ops({'TTPERF_CUSTOM_SHAPE': '(1, 1, 8, 16)'})
+        module.TestEltwiseOperations().test_glu(device=None)
+        self.assertEqual(created[0][0], (1, 1, 8, 16))
+
+    def test_glu_keeps_its_wide_default_when_only_other_settings_are_given(self):
+        module, _, created = _load_bundled_ops({'TTPERF_CUSTOM_MEMORY_CONFIG': 'l1'})
+        module.TestEltwiseOperations().test_glu(device=None)
+        self.assertEqual(created[0][0], (1, 1, 32, 64))
+        self.assertEqual(module.DEFAULT_SHAPE, (1, 1, 32, 32))
+
+    def test_complex_outputs_use_the_requested_memory(self):
+        module, ttnn, _ = _load_bundled_ops({'TTPERF_CUSTOM_MEMORY_CONFIG': 'l1'})
+        module.TestEltwiseOperations().test_real(device=None)
+        ttnn.real.assert_called_once()
+        self.assertIs(ttnn.real.call_args.kwargs['memory_config'], ttnn.L1_MEMORY_CONFIG)
+
+
+class TestEffectiveOperationConfig(unittest.TestCase):
+
+    REQUESTED = {'shape': (1, 1, 32, 32), 'dtype': 'bfloat16', 'layout': 'tile', 'memory_config': 'l1'}
+
+    def _cli(self, argv):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('TTPERF_CUSTOM_')}
+        with patch.object(t, 'load_config_file', return_value={}), patch('builtins.print'), \
+                patch.dict(os.environ, env, clear=True):
+            opts = t.parse_cli(argv)
+            return opts, dict(os.environ)
+
+    def test_single_dtype_operations_report_their_dtype(self):
+        for op, dtype in (('bitwise_not', 'int32'), ('i0_bw', 'float32'),
+                          ('real', 'float32'), ('complex_recip', 'float32'), ('add', 'bfloat16')):
+            self.assertEqual(t.effective_operation_config(op, self.REQUESTED)['dtype'], dtype, op)
+
+    def test_requested_dtype_is_kept_for_ordinary_operations(self):
+        requested = dict(self.REQUESTED, dtype='float32')
+        self.assertEqual(t.effective_operation_config('add', requested), requested)
+
+    def test_shape_falls_back_to_the_operation_default_only_when_not_requested(self):
+        self.assertEqual(
+            t.effective_operation_config('glu', self.REQUESTED, shape_requested=False)['shape'],
+            (1, 1, 32, 64))
+        self.assertEqual(
+            t.effective_operation_config('glu', self.REQUESTED, shape_requested=True)['shape'],
+            (1, 1, 32, 32))
+
+    def test_cli_without_shape_leaves_the_shape_to_the_test(self):
+        opts, env = self._cli(['glu', '--l1', '-q'])
+        self.assertEqual(opts['custom_config']['shape'], (1, 1, 32, 64))
+        self.assertNotIn('TTPERF_CUSTOM_SHAPE', env)
+        self.assertEqual(env['TTPERF_CUSTOM_MEMORY_CONFIG'], 'l1')
+
+    def test_cli_with_shape_passes_it_on(self):
+        opts, env = self._cli(['glu', '--shape', '1,1,8,16', '-q'])
+        self.assertEqual(opts['custom_config']['shape'], (1, 1, 8, 16))
+        self.assertEqual(env['TTPERF_CUSTOM_SHAPE'], '(1, 1, 8, 16)')
+
+    def test_cli_reports_float32_for_complex_operations(self):
+        opts, _ = self._cli(['real', '--dtype', 'bf16', '-q'])
+        self.assertEqual(opts['custom_config']['dtype'], 'float32')
+
+    def test_several_operations_each_get_their_own_config(self):
+        opts, env = self._cli(['add', 'glu', 'i0_bw', '--l1', '-q'])
+        configs = [case['config'] for case in opts['operation_cases']]
+        self.assertEqual([c['shape'] for c in configs], [(1, 1, 32, 32), (1, 1, 32, 64), (1, 1, 32, 32)])
+        self.assertEqual([c['dtype'] for c in configs], ['bfloat16', 'bfloat16', 'float32'])
+        self.assertNotIn('TTPERF_CUSTOM_SHAPE', env)
+
+    def test_memory_config_value_is_case_insensitive(self):
+        opts, _ = self._cli(['add', '--memory-config', 'L1', '-q'])
+        self.assertEqual(opts['custom_config']['memory_config'], 'l1')
+
+
+# ---------------------------------------------------------------------------
+# Paths relative to the tt-metal root, typed from another directory
+# ---------------------------------------------------------------------------
+
+class TestResolveTestPath(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(os.path.realpath(self.tmp.name), 'checkout')
+        self.elsewhere = os.path.join(os.path.realpath(self.tmp.name), 'elsewhere')
+        os.makedirs(os.path.join(self.root, 'tests', 'unit'))
+        os.makedirs(self.elsewhere)
+        self.test_file = os.path.join(self.root, 'tests', 'unit', 'test_a.py')
+        with open(self.test_file, 'w') as f:
+            f.write("def test_x(): pass\n")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.elsewhere)
+        finder = patch.object(t, 'find_tt_metal_path', return_value=self.root)
+        finder.start()
+        self.addCleanup(finder.stop)
+
+    def test_path_below_the_root_is_rewritten(self):
+        self.assertEqual(t.resolve_test_path('tests/unit/test_a.py::test_x[1]'),
+                         (self.test_file + '::test_x[1]', None))
+
+    def test_existing_path_is_used_as_written(self):
+        open('test_here.py', 'w').close()
+        self.assertEqual(t.resolve_test_path('test_here.py::test_y'), ('test_here.py::test_y', None))
+
+    def test_missing_path_is_reported(self):
+        self.assertEqual(t.resolve_test_path('tests/unit/nope.py::test_x'),
+                         ('tests/unit/nope.py::test_x', 'tests/unit/nope.py'))
+
+    def test_directory_below_the_root_is_a_test_path_not_a_profile_name(self):
+        with patch.object(t, 'load_config_file', return_value={}), patch('builtins.print'):
+            opts = t.parse_cli(['tests/unit', '-q'])
+        self.assertEqual(opts['test_cmd'], 'tests/unit')
+        self.assertEqual(opts['name'], 'unit')
+
+    def test_profiler_is_given_the_resolved_path(self):
+        seen = []
+
+        def fake_profile(name, test_cmd, debug):
+            seen.append(test_cmd)
+            return "no csv here"
+
+        with patch.object(sys, 'argv', ['ttperf', 'tests/unit/test_a.py', '--no-split', '-q']), \
+                patch.object(t, 'load_config_file', return_value={}), \
+                patch.object(t, 'profile_one', side_effect=fake_profile), \
+                patch('builtins.print'), self.assertRaises(SystemExit):
+            t.main()
+        self.assertEqual(seen, [self.test_file])
+
+
+# ---------------------------------------------------------------------------
+# A failed case says why
+# ---------------------------------------------------------------------------
+
+class TestFailureExcerpt(unittest.TestCase):
+
+    OUTPUT = (
+        "running pytest\n"
+        "    def test_fail():\n"
+        ">       assert compute() == 3\n"
+        "E       assert 2 == 3\n"
+        "E        +  where 2 = compute()\n"
+        "Error: device log line that is not from pytest\n"
+        "=========================== short test summary info ===========================\n"
+        "\x1b[31mFAILED\x1b[0m tests/test_a.py::test_fail - assert 2 == 3\n"
+        "========================= 1 failed in 0.10s =========================\n"
+    )
+
+    def test_picks_pytest_error_and_summary_lines(self):
+        self.assertEqual(t.failure_excerpt(self.OUTPUT), [
+            "E       assert 2 == 3",
+            "E        +  where 2 = compute()",
+            "FAILED tests/test_a.py::test_fail - assert 2 == 3",
+        ])
+
+    def test_limit_duplicates_and_long_lines(self):
+        output = "E   same\n" * 3 + "".join(f"E   line {i}\n" for i in range(20)) + "E   " + "x" * 500
+        excerpt = t.failure_excerpt(output, limit=5)
+        self.assertEqual(len(excerpt), 5)
+        self.assertEqual(excerpt[:2], ["E   same", "E   line 0"])
+        self.assertLessEqual(len(t.failure_excerpt("E   " + "x" * 500)[0]), 200)
+
+    def test_missing_file_and_skip_reasons_are_shown(self):
+        output = "ERROR: file or directory not found: tests/x.py\nSKIPPED [1] a.py:3: needs N300\n"
+        self.assertEqual(len(t.failure_excerpt(output)), 2)
+
+    def test_nothing_for_a_clean_run(self):
+        self.assertEqual(t.failure_excerpt("collected 1 item\n\n1 passed in 0.1s\n"), [])
+
+    def _run_single(self, output, debug=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, 'ops.csv')
+            with open(csv_path, 'w') as f:
+                f.write("DEVICE KERNEL DURATION [ns]\n100\n")
+            full = output + f"OPs csv generated at: {csv_path}\n"
+            with patch.object(t, 'profile_one', return_value=full), patch('builtins.print') as out:
+                ok = t.run_single('n', 'tests/test_a.py::test_fail', debug, None, True, None)
+            return ok, "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+
+    def test_failed_run_prints_the_reason_and_a_hint(self):
+        ok, printed = self._run_single(self.OUTPUT)
+        self.assertFalse(ok)
+        self.assertIn("E       assert 2 == 3", printed)
+        self.assertIn("--debug", printed)
+
+    def test_debug_run_does_not_repeat_the_output(self):
+        _, printed = self._run_single(self.OUTPUT, debug=True)
+        self.assertNotIn("From the test output", printed)
+
+    def test_passing_run_prints_no_reason(self):
+        ok, printed = self._run_single("tests/test_a.py::test_fail PASSED\n1 passed in 0.1s\n")
+        self.assertTrue(ok)
+        self.assertNotIn("--debug", printed)
+
+    def test_per_case_summary_shows_the_reason_under_the_case(self):
+        with patch.object(t, 'profile_one', return_value=self.OUTPUT), patch('builtins.print') as out:
+            ok = t.run_per_case('n', [{'cmd': 'a.py::test_fail', 'label': 'test_fail'},
+                                      {'cmd': 'a.py::test_other', 'label': 'test_other'}],
+                                False, True, None)
+        printed = "\n".join(" ".join(str(a) for a in call.args) for call in out.call_args_list)
+        self.assertFalse(ok)
+        self.assertIn("        E       assert 2 == 3", printed)
+        self.assertIn("--debug", printed)

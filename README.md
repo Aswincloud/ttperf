@@ -303,6 +303,13 @@ A misspelt operation (`ttperf sigmod`) or a test path that does not exist is
 reported straight away, with the closest operation names, before the profiler
 is started.
 
+A test path may be written relative to the tt-metal root from any directory
+(`ttperf tests/ttnn/unit_tests/test_x.py` with `TT_METAL_HOME` set).
+
+When a case does not pass, the summary is followed by the lines of the test
+output that say why (pytest's `E ...` lines and its short summary); `--debug`
+shows the whole output.
+
 ### Dynamic Configuration
 ```bash
 ttperf add --shape 1,1,32,32
@@ -361,13 +368,19 @@ The tool extracts the following key metrics:
 
 ### Shape Configuration
 - **Format**: Comma-separated integers (e.g., `1,1,32,32`)
-- **Default**: `1,1,32,32`
+- **Default**: `1,1,32,32` (`glu`, `reglu`, `geglu` and `swiglu` split the last
+  dimension in two and default to `1,1,32,64`)
 - **Example**: `--shape 2,3,64,128`
 
 ### Data Type Configuration
 - **Valid Options**: `bfloat16` (or `bf16`), `float32` (or `fp32`/`f32`), `int32` (or `i32`)
 - **Default**: `bfloat16`
 - **Example**: `--dtype float32`
+- Some operations exist for one data type only and always run with it: the
+  `bitwise_*` operations use `int32`; the complex ones (`complex_tensor`,
+  `real`, `imag`, `angle`, `conj`, `polar`, `complex_recip`) and `i0_bw` use
+  `float32`. The summary and the `--json` report show the data type and shape
+  the test really ran with.
 
 ### Layout Configuration
 - **Valid Options**: `tile`, `row_major` (or `rm`)
