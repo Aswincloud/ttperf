@@ -311,6 +311,10 @@ is started.
 A test path may be written relative to the tt-metal root from any directory
 (`ttperf tests/ttnn/unit_tests/test_x.py` with `TT_METAL_HOME` set).
 
+If the profiler CSV holds no device kernel durations at all, the total is shown
+as `n/a` (and `null` in the JSON report) rather than `0.00 ns`, with a note: it
+usually means the device profiler was not active for that run.
+
 When a case does not pass, the summary is followed by the lines of the test
 output that say why (pytest's `E ...` lines and its short summary); `--debug`
 shows the whole output.

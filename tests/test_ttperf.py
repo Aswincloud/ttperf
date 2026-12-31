@@ -2007,3 +2007,79 @@ class TestFailureExcerpt(unittest.TestCase):
                 case = json.load(f)['cases'][0]
         self.assertEqual(case['status'], 'FAILED')
         self.assertIn('E       assert 2 == 3', case['failure'])
+
+
+# ---------------------------------------------------------------------------
+# A CSV without device kernel durations is not reported as "0.00 ns"
+# ---------------------------------------------------------------------------
+
+class TestMissingDurations(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _csv(self, body, name='ops.csv'):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w') as f:
+            f.write(body)
+        return path
+
+    def test_empty_column_is_missing_not_zero(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\nRelu,\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (None, t.NO_DURATIONS))
+        self.assertIsNone(t.safe_device_kernel_duration(path))
+
+    def test_csv_without_rows_is_missing(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (None, t.NO_DURATIONS))
+
+    def test_partly_filled_column_is_summed(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,100\nHostOp,\nRelu,50.5\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (150.5, None))
+
+    def test_a_real_zero_is_kept(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,0\n")
+        self.assertEqual(t.read_device_kernel_duration(path), (0.0, None))
+
+    def test_missing_column_has_its_own_reason(self):
+        path = self._csv("OP CODE,OTHER\nAdd,1\n")
+        duration, reason = t.read_device_kernel_duration(path)
+        self.assertIsNone(duration)
+        self.assertNotEqual(reason, t.NO_DURATIONS)
+
+    def _printed(self, mock):
+        return "\n".join(" ".join(str(a) for a in call.args) for call in mock.call_args_list)
+
+    def test_single_run_shows_na_and_explains(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\n")
+        output = f"tests/test_a.py::test_x PASSED\n1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        results = []
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print') as out:
+            ok = t.run_single('n', 'tests/test_a.py::test_x', False, None, True, None, results)
+        printed = self._printed(out)
+        self.assertTrue(ok)  # the test itself passed
+        self.assertIn("total: n/a", printed)
+        self.assertNotIn("0.00 ns", printed)
+        self.assertIn("no device kernel durations", printed)
+        self.assertIsNone(results[0]['duration'])
+        self.assertEqual(results[0]['status'], 'PASSED')
+
+    def test_single_run_with_unreadable_csv_still_fails(self):
+        path = self._csv("OP CODE,OTHER\nAdd,1\n")
+        output = f"1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print'), \
+                self.assertRaises(SystemExit) as ctx:
+            t.run_single('n', 'tests/test_a.py::test_x', False, None, True, None)
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_per_case_run_explains_once(self):
+        path = self._csv("OP CODE,DEVICE KERNEL DURATION [ns]\nAdd,\n")
+        output = f"1 passed in 0.1s\nOPs csv generated at: {path}\n"
+        cases = [{'cmd': 'a.py::test_x[1]', 'label': 'test_x[1]'},
+                 {'cmd': 'a.py::test_x[2]', 'label': 'test_x[2]'}]
+        with patch.object(t, 'profile_one', return_value=output), patch('builtins.print') as out:
+            t.run_per_case('n', cases, False, True, None)
+        printed = self._printed(out)
+        self.assertEqual(printed.count("no device kernel durations"), 1)
+        self.assertEqual(printed.count("DEVICE KERNEL DURATION [ns]: n/a"), 2)

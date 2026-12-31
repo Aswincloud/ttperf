@@ -153,16 +153,42 @@ def safe_device_kernel_duration(csv_path: str) -> Optional[float]:
     row, and a composite op (e.g. swiglu) has one row per sub-op that together
     make up that case's total device time.
     """
+    return read_device_kernel_duration(csv_path)[0]
+
+
+NO_DURATIONS = "no durations"
+
+
+def read_device_kernel_duration(csv_path: str) -> Tuple[Optional[float], Optional[str]]:
+    """Return ``(total duration, None)`` or ``(None, reason)``.
+
+    The reason is ``NO_DURATIONS`` when the CSV is fine but holds no device
+    kernel duration at all (no rows, or the column is empty in every row, as
+    happens when the device profiler was not active). Adding that up would
+    give a "0.00 ns" that looks like a measurement, so it is reported as
+    missing instead. Any other problem gives a short description.
+    """
     try:
         import pandas as pd
         df = pd.read_csv(csv_path)
         target_col = "DEVICE KERNEL DURATION [ns]"
         if target_col not in df.columns:
-            return None
-        return float(df[target_col].sum())
-    except Exception:
+            return None, f"no '{target_col}' column"
+        values = pd.to_numeric(df[target_col], errors='coerce').dropna()
+        if values.empty:
+            return None, NO_DURATIONS
+        return float(values.sum()), None
+    except Exception as e:
         logger.debug("Could not read duration from %s", csv_path, exc_info=True)
-        return None
+        return None, f"cannot read the CSV ({e})"
+
+
+NO_DURATIONS_HINT = (
+    "The profiler CSV contains no device kernel durations (the column is empty), "
+    "so there is nothing to total.\n"
+    "   This usually means the device profiler was not active for this run; "
+    "check how tt-metal was built and started."
+)
 
 
 def extract_test_methods_from_file(file_path: str) -> dict:
@@ -1131,7 +1157,7 @@ def extract_test_config_and_status(output: str, csv_path: Optional[str] = None,
 def print_test_summary(
     test_info: dict,
     csv_path: str,
-    duration: float,
+    duration: Optional[float],
     custom_config: Optional[dict] = None,
     quiet: bool = False
 ) -> None:
@@ -1171,7 +1197,10 @@ def print_test_summary(
             print("Configuration: Not detected")
 
     print(f"CSV Path: {csv_path}")
-    print(f"DEVICE KERNEL DURATION [ns] total: {duration:.2f} ns")
+    if duration is None:
+        print("DEVICE KERNEL DURATION [ns] total: n/a")
+    else:
+        print(f"DEVICE KERNEL DURATION [ns] total: {duration:.2f} ns")
     print("=" * 60)
 
 
@@ -1598,9 +1627,9 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
         sys.exit(1)
 
     entry['csv_path'] = csv_path
-    duration = safe_device_kernel_duration(csv_path)
-    if duration is None:
-        print("\n❌ Could not read DEVICE KERNEL DURATION from CSV.")
+    duration, problem = read_device_kernel_duration(csv_path)
+    if duration is None and problem != NO_DURATIONS:
+        print(f"\n❌ Could not read DEVICE KERNEL DURATION from CSV: {problem}.")
         entry['status'] = 'ERROR (unreadable CSV)'
         entry['details'] = failure_excerpt(full_output)
         sys.exit(1)
@@ -1610,6 +1639,8 @@ def run_single(name, test_cmd, debug, custom_config, quiet, output_dir,
     entry['status'] = test_info['status']
     entry['config'] = custom_config or test_info['config']
     print_test_summary(test_info, csv_path, duration, custom_config, quiet=quiet)
+    if duration is None:
+        print(f"⚠️  {NO_DURATIONS_HINT}")
     if test_info['status'] != 'PASSED':
         entry['details'] = failure_excerpt(full_output)
         if not debug:
@@ -1668,6 +1699,7 @@ def run_per_case(name, cases, debug, quiet, output_dir,
 
     if results is None:
         results = []
+    no_durations = False
     case_names = [case.get('name') or generated
                   for case, generated in zip(cases, case_profile_names(name, cases))]
     for i, case in enumerate(cases, 1):
@@ -1691,7 +1723,9 @@ def run_per_case(name, cases, debug, quiet, output_dir,
         csv_path = find_csv_path(full_output)
         if csv_path:
             entry['csv_path'] = csv_path
-            entry['duration'] = safe_device_kernel_duration(csv_path)
+            entry['duration'], problem = read_device_kernel_duration(csv_path)
+            if problem == NO_DURATIONS:
+                no_durations = True
             info = extract_test_config_and_status(full_output, csv_path, case['cmd'])
             entry['status'] = info['status']
             entry['config'] = case.get('config') or info['config']
@@ -1708,6 +1742,8 @@ def run_per_case(name, cases, debug, quiet, output_dir,
             logger.debug("No CSV produced for case %s", case['label'])
 
     print_per_case_summary(results, quiet=quiet)
+    if no_durations:
+        print(f"⚠️  {NO_DURATIONS_HINT}")
     if not debug and any(r['status'] != 'PASSED' for r in results):
         print("Re-run with --debug to see the full test output.")
 
